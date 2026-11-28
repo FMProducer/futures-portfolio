@@ -95,12 +95,12 @@
   "toxic_blacklist_real": {},
   "tickers": [
     "ACEUSDT",
+    "AKEUSDT",
     "BREVUSDT",
-    "EVAAUSDT",
     "HUMAUSDT",
+    "IDOLUSDT",
     "IRYSUSDT",
     "PROMUSDT",
-    "SKYAIUSDT",
     "SLXUSDT"
   ],
   "base_ticker": "ACEUSDT",
