@@ -144,6 +144,17 @@ async def replay(config_path, feather, count, memory_reserve_store=False, native
     trace = []
     sessions = []
     session_start = [0]
+    # SAFE already credited to the external account margin by a verified earlier session, and
+    # the amount waiting for the clean restart of the session that just closed.
+    credited_safe, pending_safe = [D(0)], [D(0)]
+
+    def reported_tpv():
+        """Account wealth: the live bot book plus SAFE held in the external account margin.
+
+        The session's own ``siphoning_reserve`` is already inside ``last_tpv`` until the restart
+        clears it, so the credited SAFE is only added after that reset and never counted twice.
+        """
+        return float(D(str(docs[strategy]['last_tpv'])) + credited_safe[0])
 
     def record_wallet(wallet):
         for identity, receipt in wallet.get('share_fill_receipts', {}).items():
@@ -200,7 +211,7 @@ async def replay(config_path, feather, count, memory_reserve_store=False, native
             poll_phase[0] = 0
         if seconds == 86400:
             raise ReplayFailure('Unexpected quarantine or terminal zombie')
-        curve[index[0]] = docs[strategy]['last_tpv']
+        curve[index[0]] = reported_tpv()
         state, wallet = docs[strategy], docs[wallet_path]
         if 246500 <= index[0] <= 246900:
             trace.append(dict(bar=index[0], state={key:deepcopy(state.get(key)) for key in
@@ -283,25 +294,32 @@ async def replay(config_path, feather, count, memory_reserve_store=False, native
                 break
             state, wallet = docs[strategy], docs[wallet_path]
             assert state.get('paper_close_complete') and all(q == 0 for q in wallet['positions'].values())
-            # supervisor work: SAFE is credited to the external margin once the terminal
-            # close is verified flat (supervisor/swarm_manager.py siphon signal handler)
+            # supervisor work: SAFE is credited to the external margin once the terminal close is
+            # verified flat (supervisor/swarm_manager.py siphon signal handler); the clean restart
+            # then clears the session reserve, so the credited amount leaves the bot book exactly once.
             if state.get('stop_reason') == 'siphon':
                 assert state.get('trailing_stop_triggered') and not state.get('startup_blocked')
                 assert not state.get('rebalance_inflight') and not (state.get('funding_halt') or {}).get('active')
-                siphoning.credit_reserve(config, 'paper', ticker, state)
+                if siphoning.credit_reserve(config, 'paper', ticker, state):
+                    pending_safe[0] += D(str(state['siphon_amount']))
             finish_session()
-            totals['stops'] += 1
+            # only the equity trailing stop is a stop: the SAFE siphon closes a profitable session
+            # and the BACKTEST trailing_stops metric counts trailing stops only
+            if state.get('stop_reason') == 'equity_trailing_stop':
+                totals['stops'] += 1
             if virtual_clock: poll_phase[0] = 0
             start = index[0]
             target = max(start+1, int(np.searchsorted(stamps, state['restart_not_before']*1000)))
             skipped[0] += target-start-1
-            curve[start:min(target, count)] = state['last_tpv']
+            curve[start:min(target, count)] = reported_tpv()
             index[0] = target
             if target >= count or wallet['balance'] < 5:
                 skipped[0] += count-target
-                curve[start:] = state['last_tpv']
+                curve[start:] = reported_tpv()
                 break
             await namespace['reset_bot_state_files'](ticker, True, config, capital_override=wallet['balance'])
+            credited_safe[0] += pending_safe[0]
+            pending_safe[0] = D(0)
             session_start[0] = index[0]
     assert np.all(np.isfinite(curve))
     clock = None

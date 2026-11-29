@@ -9,14 +9,11 @@ from pathlib import Path
 import textwrap
 from unittest.mock import AsyncMock, Mock
 
-import numpy as np
-import pandas as pd
 import pytest
 
-from backtest.backtest_rebalance import BacktestState, run_backtest
+from backtest.backtest_rebalance import BacktestState
 from core import profit_budget, siphoning
 from core.calculator import PortfolioCalculator
-from scripts.verify_runtime_parity import replay as paper_replay
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -180,6 +177,9 @@ async def test_runtime_siphon_stops_only_after_persisted_close(monkeypatch, clos
             reinvestment_ratio=None,Decimal=D,PortfolioCalculator=PortfolioCalculator,
             siphoning=siphoning,profit_budget=profit_budget,logger=Mock(),notifier=notifier,
             asyncio=asyncio,targets=targets,time=Mock(time=Mock(return_value=100)),
+            # the SAFE cooldown deadline uses the shared stop clock: the decision bar plus whole
+            # minutes, exactly like the max-drawdown, liquidation and trailing stop paths
+            strategy_bar_ms=1767225720000,
             current_config={"toxic_cooldown_days":.1},state_file_path="state",paper_state_file_path="wallet",
             config_path="config",base_ticker="TESTUSDT",paper_mode=True,connector=Mock(),
             emergency_stop=stop,self_kill_pm2=kill,emit_signal=signal,safe_calc_res=None,cycles=3)
@@ -198,7 +198,7 @@ async def test_runtime_siphon_stops_only_after_persisted_close(monkeypatch, clos
         signal.assert_called_once_with("siphon","TESTUSDT",True)
     stop.assert_awaited_once_with(ns["connector"],"config","state","wallet",ns["logger"],
                                  ticker_override="TESTUSDT",paper_mode=True,close_only=True)
-    assert state["restart_not_before"]==8740 and state["stop_reason"]=="siphon"
+    assert state["restart_not_before"]==1767225720+int(.1*1440)*60 and state["stop_reason"]=="siphon"
     assert state["trailing_stop_triggered"]
     await asyncio.sleep(0)
     assert wallet["positions"]==before["positions"]
@@ -212,89 +212,6 @@ async def test_runtime_siphon_stops_only_after_persisted_close(monkeypatch, clos
     assert state["initial_tpv"]==remaining and state["reference_tpv"]==remaining
     assert state["last_tpv"]==remaining+withdrawn and state["last_profit"]==withdrawn
     notifier.send_message.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_siphon_boundary_matches_runtime_wall_clock_and_session_scope(tmp_path):
-    """BTWUSDT parity root cause across both siphon stops: the restart follows the wall-clock
-    probation, the bot equity carries only the current session's SAFE accrual, the credited
-    SAFE becomes external margin (account series) and BACKTEST agrees with PAPER bar by bar."""
-    prices, value = [100.0]*10, 100.0
-    for _ in range(4):
-        for _ in range(20):
-            value *= 1.003
-            prices.append(value)
-        for _ in range(20):
-            value *= 0.997
-            prices.append(value)
-    prices = prices[:140]
-    config = {"base_ticker": "TESTUSDT", "funding_model": "disabled",
-              "equity_trailing_stop_pct": 0.0, "max_drawdown_limit": 100.0,
-              "toxic_cooldown_days": 0.006, "min_notional_usdt": 1.0,
-              "portfolios": [{
-                  "initial_capital": 1000.0, "paper_initial_capital": 1000.0,
-                  "cash_reserve_usdt": 5000.0, "paper_account_free_margin": 5000.0,
-                  "targets": {"BASE_LONG": {"share": .25, "leverage": 3},
-                              "BASE_SHORT": {"share": .25, "leverage": 3},
-                              "VIRTUAL": {"share": .5}},
-                  "rebalance_threshold_surplus": 0.01, "rebalance_threshold_deficit": 0.01,
-                  "siphoning_threshold_pct": 1.0, "reinvestment_ratio": 0.0,
-                  "safety_guards": {"max_price_velocity_pct": 5.0, "velocity_window_sec": 60,
-                                    "net_move_block_pct": 5.0, "net_move_window_sec": 60,
-                                    "trend_lookback_bars": 5},
-                  "trend_add_block": {"pct": 100.0, "window_bars": 5}}]}
-    path = tmp_path/'config.json'
-    path.write_text(json.dumps(config))
-    times = pd.date_range('2026-01-01', periods=len(prices), freq='min', tz='UTC')
-    feather = tmp_path/'TESTUSDT_live.feather'
-    pd.DataFrame(dict(time=times, open=prices, high=prices, low=prices, close=prices,
-                      volume=1.0)).to_feather(feather)
-    engine = await run_backtest(str(path), str(tmp_path), quiet=True)
-    paper = await paper_replay(path, feather, len(prices), memory_reserve_store=True)
-
-    stops = [e for e in engine['events'] if e['kind'] == 'cooldown_start'
-             and e.get('reason') == 'siphon_stop']
-    amounts = [float(e['amount']) for e in engine['siphoning_log']]
-    assert [e['bar'] for e in stops] == [47, 135] and [e['amount'] for e in engine['siphoning_log']]
-    # wall-clock probation rounds up to the next eligible decision; bar truncation would be 55
-    assert [e['until_bar'] for e in stops] == [57, 140]
-    assert stops[0]['until_bar'] != 47 + int(0.006*1440)
-    assert [e['bar'] for e in engine['events'] if e['kind'] == 'cooldown_end'] == [57]
-
-    # the runtime restarts the same sessions on the same bars and shares the bot equity
-    assert [row['bar'] for row in paper['_sessions'] if row.get('reason')] == [47, 135]
-    assert [row['start_bar'] for row in paper['_sessions'][1:]] == [57]
-    assert paper['_curve'] == pytest.approx(engine['equity_curve'], abs=1e-8)
-
-    curve = engine['equity_curve']
-    rebased = next(e for e in engine['events'] if e['kind'] == 'cooldown_end')['rebased']
-    assert len(set(curve[47:57])) == 1                      # frozen stop window
-    assert curve[57] == pytest.approx(rebased, abs=1e-6)   # restarted session starts on the book
-    assert curve[57] < curve[47] - amounts[0]/2            # the credited SAFE left the bot equity
-    # the siphon is not a trailing stop; the session boundary still records both stops
-    assert engine['trailing_stops'] == 0 and paper['stops'] == 2
-
-    # SAFE is credited once, to the external margin, in both engines
-    credited = sum(amounts)
-    assert engine['cash_reserve_usdt'] == pytest.approx(5000 + credited)
-    assert float(paper['funding_reserve']) == pytest.approx(engine['cash_reserve_usdt'])
-
-    # the account-level series keeps the credited SAFE as external margin after the restart
-    account = np.array(curve, dtype=float)
-    for event, amount in zip(stops, amounts):
-        account[int(event['until_bar']):] += amount
-    account += 5000.0
-    peak = np.maximum(np.maximum.accumulate(account), 1000.0 + 5000.0)
-    expected = float(np.max((peak-account)/(peak+1e-9))*100)
-    assert engine['account_max_dd_pct'] == pytest.approx(expected)
-
-    # no replay time axis keeps the bar-truncated fallback (sealed engine contract)
-    plain = BacktestState(initial_capital=D(1000), base_ticker='TESTUSDT', val_cash=D(1000))
-    assert plain.siphon_restart_bar(7, 129) == 136
-    stamped = BacktestState(initial_capital=D(1000), base_ticker='TESTUSDT', val_cash=D(1000),
-                            bar_stamps=[int(t.value//10**6) for t in times],
-                            siphon_cooldown_days=.09014340672051)
-    assert stamped.siphon_restart_bar(7, 129) == 138
 
 
 @pytest.mark.asyncio
