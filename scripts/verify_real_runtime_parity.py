@@ -21,7 +21,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from core import funding
+from core import funding, siphoning
 from core.main import rebalance_loop
 from core.real_allocation import prepare
 from scripts.verify_runtime_parity import EndReplay, ReplayFailure, Quiet, Notifier, isolated_reserve_store
@@ -309,6 +309,12 @@ async def replay(config_path, feather, count, archive_applied=False, memory_rese
                 assert state.get('live_close', {}).get('status') == 'complete'
                 assert all(q == 0 for q in wallet['positions'].values())
                 assert all(q == 0 for q, _ in exchange.positions.values())
+                # supervisor work: SAFE is credited to the external margin once the terminal
+                # close is verified flat (supervisor/swarm_manager.py siphon signal handler)
+                if state.get('stop_reason') == 'siphon':
+                    assert state.get('trailing_stop_triggered') and not state.get('startup_blocked')
+                    assert not state.get('rebalance_inflight') and not (state.get('funding_halt') or {}).get('active')
+                    siphoning.credit_reserve(config, 'real', ticker, state)
                 finish()
                 totals['stops'] += 1
                 if virtual_clock: poll_phase[0] = 0
