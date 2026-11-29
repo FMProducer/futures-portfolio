@@ -27,7 +27,7 @@
   "max_drawdown_limit": 100.0,
   "max_drawdown_cooldown_days": 365.0,
   "equity_trailing_stop_pct": 0.3,
-  "equity_trailing_stop_activation_pct": 1.55,
+  "equity_trailing_stop_activation_pct": 1000000.55,
   "equity_trailing_stop_timeout_sec": 34.454466312271094,
   "toxic_cooldown_days": 0.09014340672051,
   "use_v2_scoring": true,
@@ -42,7 +42,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": 250000.0,
+      "paper_account_free_margin": "250051.374451571460675",
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -50,7 +50,7 @@
       "liquidation_distance_warn_pct": 40.0,
       "liquidation_distance_crit_pct": 25.0,
       "post_factum_liquidation_check": true,
-      "siphoning_threshold_pct": 5.0,
+      "siphoning_threshold_pct": 3.3,
       "targets": {
         "BASE_LONG": {
           "share": 0.25,
@@ -95,8 +95,8 @@
   "toxic_blacklist_real": {},
   "tickers": [
     "ACEUSDT",
-    "AKEUSDT",
     "BREVUSDT",
+    "GRVTUSDT",
     "HUMAUSDT",
     "IDOLUSDT",
     "IRYSUSDT",
@@ -104,7 +104,13 @@
     "SLXUSDT"
   ],
   "base_ticker": "ACEUSDT",
-  "probation_paper": {},
+  "probation_paper": {
+    "AKEUSDT": 1795989718.8636386
+  },
   "probation_real": {},
-  "paper_backtest_gate": true
+  "paper_backtest_gate": true,
+  "siphoning_credits": {
+    "paper:AKEUSDT:1795859134.7278326:5": "51.374451571460675"
+  },
+  "funding_reserve_receipts": {}
 }
