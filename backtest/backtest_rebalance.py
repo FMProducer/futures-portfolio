@@ -23,6 +23,7 @@ try:
     from core import share_trail
     from core import profit_budget, siphoning
     from core.capital import drawdown_threshold, trailing_stop_active
+    from core.backtest_rules import MINUTE_FINALIZE_MARGIN_MS
 except ImportError:
     import sys
     sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -32,6 +33,7 @@ except ImportError:
     from core import share_trail
     from core import profit_budget, siphoning
     from core.capital import drawdown_threshold, trailing_stop_active
+    from core.backtest_rules import MINUTE_FINALIZE_MARGIN_MS
 
 # HTF 5m Indicator
 # Note: HTF5MIndicator and apply_variant_targets are defined in backtest/htf_5m_indicator.py
@@ -42,6 +44,13 @@ logger = logging.getLogger("Backtest")
 
 getcontext().prec = 28
 getcontext().rounding = ROUND_HALF_EVEN
+
+# A runtime decision for bar i lands after that candle closes: candle-open + 60s + the
+# finalize margin + poll slack (scripts/verify_runtime_parity.py clock_offsets: premature
+# +1000ms, valid margin+1000ms). Only the SAFE probation is wall-clock, so only the siphon
+# restart translates a seconds deadline into bars through this offset.
+SIPHON_DECISION_MS = 60000 + MINUTE_FINALIZE_MARGIN_MS + 1000
+
 
 class MarketOrderSlippageSimulator:
     """Симулятор рыночных ордеров с учетом проскальзывания и Taker-комиссии."""
@@ -170,6 +179,14 @@ class BacktestState:
     long_entry_price: Decimal = Decimal('0')
     short_entry_price: Decimal = Decimal('0')
     siphoning_reserve: Decimal = Decimal('0')
+    # SAFE accrued inside the current session: the runtime restarts each session with a
+    # clean reserve (supervisor reset_bot_state_files), so only this accrual stays in the
+    # reported equity; the cumulative credit lives in account_free_margin.
+    session_reserve: Decimal = Decimal('0')
+    # replay time axis (ms candle-open stamps) and the wall-clock SAFE probation, used to
+    # translate the runtime siphon deadline into the first eligible decision bar
+    bar_stamps: Optional[Any] = None
+    siphon_cooldown_days: float = 0.0
     rebalance_preferred_key: Optional[str] = None
     cycles: int = 0
     skipped_expansions_counter: int = 0
@@ -261,6 +278,19 @@ class BacktestState:
     def accounting_residual(self, price: Decimal) -> Decimal:
         return (self.get_tpv(price) + self.siphoning_reserve) - self.accounting_equity(price)
 
+    def reported_frozen(self) -> Decimal:
+        """Frozen equity the runtime reports: bot book plus only this session's SAFE accrual."""
+        return self.dormant_capital - self.siphoning_reserve + self.session_reserve
+
+    def siphon_restart_bar(self, bar: int, fallback_bars: int) -> int:
+        """SAFE probation is wall-clock (supervisor: now + days*86400, tests/test_siphoning.py);
+        round it up to the first modeled decision whose candle opens after that deadline."""
+        if self.bar_stamps is None or len(self.bar_stamps) <= bar:
+            return bar + fallback_bars
+        deadline_ms = ((int(self.bar_stamps[bar]) + SIPHON_DECISION_MS) / 1000.0
+                       + float(self.siphon_cooldown_days) * 86400.0) * 1000.0
+        return max(bar + 1, int(np.searchsorted(self.bar_stamps, deadline_ms)))
+
     def check_accounting(self, price: Decimal, bar: int, context: str = "") -> Decimal:
         expected = self.accounting_equity(price)
         actual = self.get_tpv(price) + self.siphoning_reserve
@@ -313,6 +343,7 @@ class BacktestState:
             return Decimal('0')
         self.virt_debt -= amount
         self.siphoning_reserve += amount
+        self.session_reserve += amount
         return amount
 
     def pay_funding(self, amount: Decimal) -> Decimal:
@@ -735,6 +766,8 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
             ledger_base=Decimal(str(initial_capital)),
             account_free_margin=Decimal(str(cash_reserve_usdt)),
             realized_ath=float(initial_capital),
+            bar_stamps=time_window,
+            siphon_cooldown_days=float(toxic_cooldown_days),
         )
 
         if trail_distance > 0:
@@ -943,14 +976,14 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                     share_trail.reset_all(state.share_trail)
                     state.log_event(i, "share_trail_reset_all", float(state.dormant_capital), "funding halt close")
                 logger.warning(f"Bar {i}: Funding halt — positions closed.")
-                state.history.append(float(state.dormant_capital))
+                state.history.append(float(state.reported_frozen()))
                 continue
 
             # --- 1.5 Cooldown & Rebase Logic ---
             if state.cooldown_until_bar > 0:
                 state.dormant_capital = state.get_tpv(mid_price) + state.siphoning_reserve
             if i < state.cooldown_until_bar:
-                state.history.append(float(state.dormant_capital))
+                state.history.append(float(state.reported_frozen()))
                 continue
             # B1: funding halt — persistent block; no timer, no auto-clear.
             # Funding events (credits/debits) are still processed above;
@@ -958,7 +991,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
             if state.funding_halt_active:
                 state.dormant_capital = Decimal(str(
                     state.get_tpv_fast(float(mid_price)) + float(state.siphoning_reserve)))
-                state.history.append(float(state.dormant_capital))
+                state.history.append(float(state.reported_frozen()))
                 continue
 
             if i == state.cooldown_until_bar and state.cooldown_until_bar > 0:
@@ -967,7 +1000,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                     logger.critical(f"Bar {i}: Capital too low to restart ({active_restart_capital:.2f}). Backtest effectively dead.")
                     state.log_event(i, "cooldown_dead", float(state.dormant_capital), "capital below 5 USDT")
                     state.cooldown_until_bar = len(df) + 1  # Dead forever
-                    state.history.append(float(state.dormant_capital))
+                    state.history.append(float(state.reported_frozen()))
                     continue
 
                 logger.info(f"Bar {i}: Cooldown finished. Reviving bot. Rebased capital: {active_restart_capital:.2f}")
@@ -1000,6 +1033,8 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                     + state.liquidation_loss_total + state.siphoning_reserve
                 )
                 state.cooldown_until_bar = 0
+                # the credited leave is external margin now: the new session reports its own book
+                state.session_reserve = Decimal('0')
                 if state.share_trail is not None:
                     share_trail.reset_all(state.share_trail)
                     state.log_event(i, "share_trail_reset_all", float(state.get_tpv_fast(float(mid_price))),
@@ -1050,7 +1085,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                 state.log_event(i, "cooldown_start", float(state.dormant_capital),
                                 "max drawdown limit", until_bar=int(state.cooldown_until_bar),
                                 reason="max_dd_stop")
-                state.history.append(float(state.dormant_capital))
+                state.history.append(float(state.reported_frozen()))
                 continue
 
             # --- 2. Portfolio Calculation ---
@@ -1560,7 +1595,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                                     "predictive liquidation", until_bar=int(state.cooldown_until_bar),
                                     reason="liquidation")
                     logger.warning(f"Bar {i}: Entering {toxic_cooldown_days}d cooldown after Predictive Liquidation.")
-                    state.history.append(float(state.dormant_capital))
+                    state.history.append(float(state.reported_frozen()))
                     continue
                 elif liq_distance_warn_pct != 0 and cross_liq_dist_pct <= liq_distance_warn_pct:
                     logger.debug(f"Bar {i}: CROSS Liquidation Warning! Distance={float(cross_liq_dist_pct):.1f}%")
@@ -1606,7 +1641,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                                     "hard liquidation", until_bar=int(state.cooldown_until_bar),
                                     reason="liquidation")
                     logger.warning(f"Bar {i}: Entering {toxic_cooldown_days}d cooldown after HARD Liquidation.")
-                    state.history.append(float(state.dormant_capital))
+                    state.history.append(float(state.reported_frozen()))
                     continue
 
             # --- 4. SAFE Siphoning ---
@@ -1619,8 +1654,6 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
             if siphon_amount > Decimal('0.1'):
                 virtual_before = state.virt_debt
                 took = state.siphon_from_virtual(siphon_amount)
-                state.account_free_margin += took
-                portfolio_cfg["cash_reserve_usdt"] = float(state.account_free_margin)
                 profit_budget.charge(state.profit_book, float(took))
                 state.initial_capital = (state.get_tpv(mid_price) if float(portfolio_cfg.get("siphoning_pct") or 0) > 0
                                          else Decimal(str(trading_initial_capital)))
@@ -1639,15 +1672,19 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                     state.close_position_for_funding_shortfall(
                         leg, qty, mid_price, sim, i, trigger="siphon_stop")
                 state.check_accounting(mid_price, i, "siphon_stop")
+                # SAFE is credited to the external account margin only after the verified
+                # flat close, exactly once per session (supervisor signal handler).
+                state.account_free_margin += took
+                portfolio_cfg["cash_reserve_usdt"] = float(state.account_free_margin)
                 if state.share_trail is not None:
                     share_trail.reset_all(state.share_trail)
                 state.trailing_stop_triggered = True
                 state.dormant_capital = state.get_tpv(mid_price) + state.siphoning_reserve
-                state.cooldown_until_bar = i + cooldown_bars_duration
+                state.cooldown_until_bar = state.siphon_restart_bar(i, cooldown_bars_duration)
                 state.log_event(i, "siphon_stop", float(state.dormant_capital), "SAFE session closed")
                 state.log_event(i, "cooldown_start", float(state.dormant_capital), "SAFE session closed",
                                 until_bar=int(state.cooldown_until_bar), reason="siphon_stop")
-                state.history.append(float(state.dormant_capital))
+                state.history.append(float(state.reported_frozen()))
                 continue
 
             # --- 4c. Trailing Stop ---
@@ -1688,13 +1725,13 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                                             f"trailing stop DD {drawdown_from_ath:.2f}%",
                                             until_bar=int(state.cooldown_until_bar),
                                             reason="trailing_stop")
-                            state.history.append(float(state.dormant_capital))
+                            state.history.append(float(state.reported_frozen()))
                             continue
 
             # --- 5. Bar-boundary accounting invariant ---
             current_tpv = state.get_tpv(mid_price)
             state.check_accounting(mid_price, i, "bar_close")
-            state.history.append(float(current_tpv + state.siphoning_reserve))
+            state.history.append(float(current_tpv + state.session_reserve))
             # Account default is account-level: external free margin keeps the account
             # solvent while the 1000-portfolio book can run negative on MTM losses.
             if current_tpv + state.funding_accounting_offset + state.account_free_margin <= 0:
@@ -1714,10 +1751,20 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
         max_eq: npt.NDArray[np.float64] = np.maximum(np.maximum.accumulate(equity_curve), initial_capital)
         dd: npt.NDArray[np.float64] = (max_eq - equity_curve) / (max_eq + 1e-9)
         max_dd_pct: float = np.max(dd) * 100 if len(dd) > 0 else 0.0
-        # Account MaxDD: normalized to total collateral (bot trading capital + external cash reserve)
-        acc_reserve = float(cash_reserve_usdt)
-        acc_curve = equity_curve + acc_reserve
-        acc_init = initial_capital + acc_reserve
+        # restart bar of every SAFE stop: until then the siphoned amount is still inside the
+        # bot book, afterwards it is credited external margin
+        siphon_restarts = {int(event['bar']): int(event['until_bar']) for event in state.events
+                           if event['kind'] == 'cooldown_start' and event.get('reason') == 'siphon_stop'}
+        # Account MaxDD: normalized to total collateral (bot trading capital + external cash reserve).
+        # The parity bot curve carries only the current session's SAFE accrual, so the account
+        # series adds back the external margin: the credited SAFE leaves the book at the
+        # restart after each siphon stop (the bot TPV and account series stay distinct).
+        account_reserve = np.full(len(equity_curve), float(cash_reserve_usdt), dtype=np.float64)
+        for entry in state.siphoning_log:
+            restart = siphon_restarts.get(int(entry['bar']), len(equity_curve))
+            account_reserve[restart:] += float(entry['amount'])
+        acc_curve = equity_curve + account_reserve
+        acc_init = initial_capital + float(cash_reserve_usdt)
         max_acc_eq = np.maximum(np.maximum.accumulate(acc_curve), acc_init)
         acc_dd = (max_acc_eq - acc_curve) / (max_acc_eq + 1e-9)
         account_max_dd_pct: float = np.max(acc_dd) * 100 if len(acc_dd) > 0 else 0.0

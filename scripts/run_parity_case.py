@@ -48,12 +48,16 @@ def compare(directory, info):
         else:
             curve = json.loads((directory/f'{mode}_curve.json').read_text())
             trades = json.loads((directory/f'{mode}_fills.json').read_text())
+            sessions = json.loads((directory/f'{mode}_sessions.json').read_text())
             fees = sum(float(row['commission']) for row in trades)
             paid, final_reserve = result['funding'], float(result['funding_reserve'])
             cycles, stops = result['cycles'], result['stops']
             positions = {leg.lower():result['positions'].get(f'{info["ticker"]}_{leg}',0) for leg in ('LONG','SHORT')}
             if D(result['min_cash']) < 0 or D(result['min_virtual']) < 0:
                 failures.append(f'{mode}: negative CASH or VIRTUAL')
+            # the SAFE siphon closes a profitable session, it is not a trailing stop:
+            # compare stop counts on the same semantics (boundary lists still cover every stop)
+            trailing_stops = sum(1 for row in sessions if row.get('reason') and row['reason'] != 'siphon')
         if len(curve) != info['bars']: failures.append(f'{mode}: incomplete equity curve')
         curves[mode], fills[mode] = curve, trades
         modes[mode] = dict(profit_pct=(curve[-1]/float(capital)-1)*100,
@@ -61,7 +65,8 @@ def compare(directory, info):
             max_dd_pct=float(np.max((np.maximum(np.maximum.accumulate(curve),float(capital))-curve)/
                                    np.maximum(np.maximum.accumulate(curve),float(capital)))*100),
             final_tpv=curve[-1], minimum_tpv=min(curve), commission=fees, funding_paid=paid,
-            reserve_end=final_reserve, cycles=cycles,stops=stops,market_fills=len(trades),positions=positions)
+            reserve_end=final_reserve, cycles=cycles,stops=trailing_stops if mode != 'backtest' else stops,
+            market_fills=len(trades),positions=positions)
     errors = {}
     if len(modes)==3:
         reference = modes['backtest']
@@ -73,8 +78,10 @@ def compare(directory, info):
                     difference = np.abs(np.array(curves[mode])-curves['backtest'])
                     first = int(np.flatnonzero(difference>=1e-8)[0])
                     failures.append(f'{mode}: first equity mismatch at bar {first}, maximum error {error}')
-            for key in ('cycles','stops','market_fills','positions'):
+            for key in ('cycles','market_fills','positions'):
                 if modes[mode][key] != reference[key]: failures.append(f'{mode}: {key} mismatch')
+            if modes[mode]['stops'] != reference['stops']:
+                failures.append(f'{mode}: trailing stop count mismatch')
             for key in ('commission','funding_paid','reserve_end'):
                 if abs(modes[mode][key]-reference[key])>=1e-8: failures.append(f'{mode}: {key} mismatch')
             if len(fills[mode]) == len(fills['backtest']):
