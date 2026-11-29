@@ -2192,7 +2192,10 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                     asyncio.create_task(notifier.send_message(f"💰 <b>SAFE</b>: +{amount:.4f} USDT (Surplus)"))
                     state.update(trailing_stop_triggered=True, stop_reason="siphon",
                                  siphon_amount=float(amount), rebalance_cycles=cycles, initial_build_pending=None,
-                                 restart_not_before=time.time() + float(current_config.get("toxic_cooldown_days", 0.1)) * 86400)
+                                 # the SAFE cooldown shares the stop-clock contract of every other
+                                 # stop: the decision bar plus whole minutes (supervisor probation
+                                 # still gates the actual restart, so this adds no policy)
+                                 restart_not_before=strategy_bar_ms/1000 + int(float(current_config.get("toxic_cooldown_days", .1))*1440)*60)
                     from core.funding import save_funding_boundary, load_funding_state
                     journal, halt = load_funding_state(state, config_path=config_path)
                     save_funding_boundary(state_file_path, paper_state_file_path, state, paper_state, journal, halt)
