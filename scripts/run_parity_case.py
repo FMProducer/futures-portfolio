@@ -13,7 +13,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from backtest.backtest_rebalance import run_backtest
-from scripts.parity_funding import HistoricalFunding, backtest_funding_bridge
+from scripts.parity_funding import HistoricalFunding, funding_delivery_offset_ms, backtest_funding_bridge
 from scripts.verify_runtime_parity import replay as paper_replay
 from scripts.verify_real_runtime_parity import replay as real_replay
 
@@ -91,7 +91,8 @@ def compare(directory, info):
         for mode in ('paper','real'):
             name = 'paper_funding.json' if mode=='paper' else 'real_funding_receipts.json'
             rows = json.loads((directory/name).read_text())
-            stream = [(int(round(row['event_time']*1000))-(60000 if mode=='real' else 0),D(str(row['signed_amount']))) for row in rows]
+            delivery_offset = funding_delivery_offset_ms(info.get('virtual_clock', False))
+            stream = [(int(round(row['event_time']*1000))-(delivery_offset if mode=='real' else 0),D(str(row['signed_amount']))) for row in rows]
             if len(stream)!=len(expected) or any(t!=u or abs(v-w)>=D('1e-18') for (t,v),(u,w) in zip(stream,expected)):
                 failures.append(f'{mode}: historical funding cashflow mismatch')
         bt_stops = [row['bar'] for row in json.loads((directory/'backtest.json').read_text())['events'] if row['kind']=='cooldown_start']
@@ -123,12 +124,20 @@ async def run_case(directory):
     def schedule(): return HistoricalFunding(info['ticker'],rows) if rows is not None else None
     write(directory/'status.json',dict(status='RUNNING',stage='backtest'))
     book = schedule()
+    backtest_config = config_path
+    if book:
+        # backtest_rebalance rejects signed_actual without a scenario journal before its
+        # funding bridge runs; the bridge supplies the actual rates.
+        write(directory/'backtest_bootstrap_events.json', [])
+        write(directory/'backtest_bootstrap_config.json',
+              dict(config, funding_scenario=str(directory/'backtest_bootstrap_events.json')))
+        backtest_config = directory/'backtest_bootstrap_config.json'
     try:
         if book:
             with backtest_funding_bridge(book):
-                b = await run_backtest(str(config_path),str(data.parent),ticker_override=info['ticker'],days=days,quiet=True)
+                b = await run_backtest(str(backtest_config),str(data.parent),ticker_override=info['ticker'],days=days,quiet=True)
         else:
-            b = await run_backtest(str(config_path),str(data.parent),ticker_override=info['ticker'],days=days,quiet=True)
+            b = await run_backtest(str(backtest_config),str(data.parent),ticker_override=info['ticker'],days=days,quiet=True)
         assert b is not None
         write(directory/'backtest.json',b)
         observations = book.observations if book else []

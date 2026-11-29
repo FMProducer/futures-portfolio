@@ -8,6 +8,15 @@ from unittest.mock import patch
 
 from core import funding
 
+def funding_delivery_offset_ms(virtual_clock=False):
+    """Synthetic REAL delivery instant of a funding row, tied to the replay clock.
+
+    The REAL poll ends at candle open plus the clock's finalize offset, so the delivery
+    instant must use the same offset to stay inside the poll window of the bar where the
+    shared due cursor first sees it and ahead of the native late-event boundary.
+    """
+    return 66000 if virtual_clock else 60000
+
 
 class HistoricalFunding:
     def __init__(self, symbol, rows):
