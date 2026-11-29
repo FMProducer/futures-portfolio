@@ -81,6 +81,19 @@ def isolated_reserve_store(config, memory=False, directory=None):
             config['funding_reserve_checkpoint'] = saved.get('funding_reserve_checkpoint')
             return result
 
+        def credit_safe(mode, ticker, state):
+            """Credit SAFE into the isolated store once; the live config only mirrors it."""
+            saved = snapshot[0] if memory else json.loads(path.read_text(encoding='utf-8'))
+            if not siphoning.credit_reserve(saved, mode, ticker, state):
+                return False
+            from core import storage
+            storage._atomic_save_json(path, saved)
+            for key in funding_store.KEYS:
+                if key in saved['portfolios'][0]:
+                    config['portfolios'][0][key] = saved['portfolios'][0][key]
+            config['siphoning_credits'] = saved.get('siphoning_credits', {})
+            return True
+
         with ExitStack() as stack:
             stack.enter_context(patch('core.funding_store.archive_events',
                                       new=lambda _path, *args: original_archive(str(path), *args)))
@@ -97,7 +110,7 @@ def isolated_reserve_store(config, memory=False, directory=None):
                 stack.enter_context(patch('core.funding_store.FileLock', new=lambda *a, **kw: nullcontext()))
                 stack.enter_context(patch('core.storage._atomic_save_json', new=save))
                 stack.enter_context(patch('builtins.open', new=read))
-            yield settle
+            yield settle, credit_safe
 
 
 async def replay(config_path, feather, count, memory_reserve_store=False, native_persistence=False,
@@ -276,7 +289,7 @@ async def replay(config_path, feather, count, memory_reserve_store=False, native
     # the real 5000ms margin and polls once before it and once after it for every bar.
     with paper_funding_bridge(funding_rates), \
          (nullcontext() if native_persistence else patch('core.funding.atomic_save_json', new=memory_atomic)), \
-         isolated_reserve_store(config, memory_reserve_store, state_root if native_persistence else None) as settle, patch('core.funding_store.settle', new=settle), \
+         isolated_reserve_store(config, memory_reserve_store, state_root if native_persistence else None) as (settle, credit_safe), patch('core.funding_store.settle', new=settle), \
           patch('core.main.time.time', new=current), patch('core.main.asyncio.sleep', new=advance), \
           (nullcontext() if virtual_clock else patch('core.backtest_rules.MINUTE_FINALIZE_MARGIN_MS', 0)), \
           (patch('core.backtest_rules.strategy_minutes', new=strategy_minutes_checked) if virtual_clock else nullcontext()), \
@@ -300,7 +313,7 @@ async def replay(config_path, feather, count, memory_reserve_store=False, native
             if state.get('stop_reason') == 'siphon':
                 assert state.get('trailing_stop_triggered') and not state.get('startup_blocked')
                 assert not state.get('rebalance_inflight') and not (state.get('funding_halt') or {}).get('active')
-                if siphoning.credit_reserve(config, 'paper', ticker, state):
+                if credit_safe('paper', ticker, state):
                     pending_safe[0] += D(str(state['siphon_amount']))
             finish_session()
             # only the equity trailing stop is a stop: the SAFE siphon closes a profitable session

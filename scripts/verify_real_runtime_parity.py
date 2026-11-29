@@ -21,9 +21,10 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from core import funding, siphoning
+from core import funding
 from core.main import rebalance_loop
 from core.real_allocation import prepare
+from scripts.parity_funding import funding_delivery_offset_ms
 from scripts.verify_runtime_parity import EndReplay, ReplayFailure, Quiet, Notifier, isolated_reserve_store
 
 
@@ -32,9 +33,11 @@ class Exchange:
     api_key, testnet, client = 'offline-replay-no-exchange-credentials', False, True
 
     def __init__(self, ticker, prices, stamps, index, capital, reserve, targets, archive_applied=False,
-                 funding_model='legacy_constant', funding_rates=None, clock=None):
+                 funding_model='legacy_constant', funding_rates=None, clock=None,
+                 delivery_offset=funding_delivery_offset_ms()):
         self.ticker, self.prices, self.stamps, self.index = ticker, prices, stamps, index
         self.clock = clock
+        self.delivery_offset = delivery_offset
         self.wallet = D(str(capital)) + D(str(reserve))
         self.targets = targets
         self.archive_applied = archive_applied
@@ -126,7 +129,8 @@ class Exchange:
                 amount = self.funding_rates.amount(row, self.positions['LONG'][0], self.positions['SHORT'][0])
                 self.wallet += amount
                 self.income.append(dict(symbol=symbol, incomeType='FUNDING_FEE', asset='USDT',
-                    tranId=row['fundingTime'], time=row['fundingTime']+60000, income=str(amount)))
+                    tranId=row['fundingTime'], time=row['fundingTime']+self.delivery_offset,
+                    income=str(amount)))
             return [r for r in self.income[-max(2, len(self.income)-previous_count):]
                     if since < r['time'] <= until and D(r['income']) != 0]
         if self.funding_bar != self.index[0]:
@@ -169,7 +173,7 @@ async def replay(config_path, feather, count, archive_applied=False, memory_rese
     capital = portfolio['initial_capital']
     exchange = Exchange(ticker, prices, stamps, index, capital, portfolio['cash_reserve_usdt'],
                         portfolio['targets'], archive_applied, config.get('funding_model'), funding_rates,
-                        clock=lambda: current())
+                        clock=lambda: current(), delivery_offset=funding_delivery_offset_ms(virtual_clock))
     totals = dict(cycles=0, stops=0)
     session_start = [0]
     # SAFE already credited to the external account margin by a verified earlier session, and
@@ -288,7 +292,7 @@ async def replay(config_path, feather, count, archive_applied=False, memory_rese
 
         runtime_config_path=root/'config.json' if native_persistence else config_path
         with (nullcontext() if native_persistence else patch('core.funding.atomic_save_json', new=memory_atomic)), \
-             isolated_reserve_store(config, memory_reserve_store, root if native_persistence else None) as settle, patch('core.funding_store.settle', new=settle), \
+             isolated_reserve_store(config, memory_reserve_store, root if native_persistence else None) as (settle, credit_safe), patch('core.funding_store.settle', new=settle), \
                patch('core.main.time.time', new=current), patch('core.main.asyncio.sleep', new=advance), \
                (nullcontext() if virtual_clock else patch('core.backtest_rules.MINUTE_FINALIZE_MARGIN_MS', 0)), \
                (patch('core.backtest_rules.strategy_minutes', new=strategy_minutes_checked) if virtual_clock else nullcontext()), \
@@ -326,7 +330,7 @@ async def replay(config_path, feather, count, archive_applied=False, memory_rese
                 if state.get('stop_reason') == 'siphon':
                     assert state.get('trailing_stop_triggered') and not state.get('startup_blocked')
                     assert not state.get('rebalance_inflight') and not (state.get('funding_halt') or {}).get('active')
-                    if siphoning.credit_reserve(config, 'real', ticker, state):
+                    if credit_safe('real', ticker, state):
                         pending_safe[0] += D(str(state['siphon_amount']))
                 finish()
                 # only the equity trailing stop is a stop: the SAFE siphon closes a profitable session
