@@ -146,27 +146,56 @@ def bind(root, ticker, state):
         db.commit()
 
 
+def safe_receipts(root, ticker, state):
+    """Exact positive external SAFE credit receipts bound to this session."""
+    config_path = root / "config.json"
+    if not config_path.exists():
+        return []
+    config = json.loads(config_path.read_text(encoding='utf-8'))
+    identity = f":{ticker}:{state.get('started_at')}:{state.get('rebalance_cycles', 0)}"
+    receipts = []
+    for mode in ("paper", "real"):
+        value = (config.get("siphoning_credits") or {}).get(f"{mode}{identity}")
+        if value is None:
+            continue
+        credited = amount(value)
+        if credited <= 0:
+            raise ValueError("Invalid SAFE credit receipt")
+        receipts.append(credited)
+    return receipts
+
+
 def release(root, ticker, state, wallet, rotation=False):
     if not state.get("paper_close_complete") or any(Decimal(str(q)) != 0 for q in wallet.get("positions", {}).values()):
         raise ValueError("PAPER capital return requires confirmed flat close")
     equity = amount(wallet["balance"]) + amount(state.get("siphoning_reserve", 0))
     if abs(equity - Decimal(str(state['last_tpv']))) > Decimal('0.0001'):
         raise ValueError("PAPER closing equity mismatch")
+    # SAFE stays external: only the deployable pool delta returns, and only once
+    # the matching external credit receipt proves the reserve left the pool.
+    deployable, safed = amount(wallet["balance"]), amount(state.get("siphoning_reserve", 0))
+    if safed > 0 and safe_receipts(root, ticker, state) != [safed]:
+        raise ValueError("SAFE receipt pending or mismatched; capital retained")
     with ctx_closing(sqlite3.connect(database(root))) as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT released,session,capital FROM allocations WHERE ticker=?", (ticker,)).fetchone()
         if not row or row[1] != str(state['started_at']):
             db.rollback()
             raise ValueError("PAPER release identity mismatch")
+        rebased = "initial_tpv" in state and amount(row[2]) != amount(state["initial_tpv"])
+        if rebased and not (state.get("stop_reason") == "siphon"
+                            and safe_receipts(root, ticker, state) == [safed] and safed > 0):
+            db.rollback()
+            raise ValueError("PAPER terminal ticker/capital mismatch")
         if row[0]:
             db.rollback()
             return
         cash = amount(db.execute("SELECT cash FROM account").fetchone()[0])
-        db.execute("UPDATE account SET cash=?", (str(cash+equity),))
+        db.execute("UPDATE account SET cash=?", (str(cash+deployable),))
         db.execute("UPDATE allocations SET released=1 WHERE ticker=?", (ticker,))
-        db.execute("INSERT INTO events VALUES(?,?,?,?)", (time.time(), ticker, "return", str(equity)))
-        if rotation and equity < amount(row[2]):
-            db.execute("INSERT INTO events VALUES(?,?,?,?)", (time.time(), ticker, "rotation_loss", str(equity-amount(row[2]))))
+        db.execute("INSERT INTO events VALUES(?,?,?,?)", (time.time(), ticker, "return", str(deployable)))
+        if rotation and deployable < amount(row[2]):
+            db.execute("INSERT INTO events VALUES(?,?,?,?)", (time.time(), ticker, "rotation_loss", str(deployable-amount(row[2]))))
         db.commit()
 
 
@@ -246,8 +275,20 @@ def reconcile_terminal_allocations(root, recover=False):
             archive = json.loads(archive_raw)
             if archive.get("state") != json.loads(state_raw) or archive.get("paper_state") != json.loads(wallet_raw) or not archive.get("close_event"):
                 raise ValueError("PAPER terminal archive/state/wallet mismatch")
-            if state.get("base_ticker") != ticker or wallet.get("base_ticker") != ticker or amount(state["initial_tpv"]) != amount(capital):
+            if state.get("base_ticker") != ticker or wallet.get("base_ticker") != ticker:
                 raise ValueError("PAPER terminal ticker/capital mismatch")
+            if amount(state["initial_tpv"]) != amount(capital):
+                # Legacy SAFE-rebased sessions release only with a proven external
+                # receipt; without one the capital stays allocated (fail-closed).
+                if state.get("stop_reason") != "siphon":
+                    raise ValueError("PAPER terminal ticker/capital mismatch")
+                if safe_receipts(root, ticker, state) != [amount(state.get("siphoning_reserve", 0))]:
+                    continue
+            # No pool return before the receipt: a pending SAFE credit retains the
+            # allocation instead of blocking the confirmed close.
+            if amount(state.get("siphoning_reserve", 0)) > 0 and \
+                    safe_receipts(root, ticker, state) != [amount(state.get("siphoning_reserve", 0))]:
+                continue
             positions = wallet.get("positions", {})
             if not all(f"{ticker}_{leg}" in positions for leg in ("LONG", "SHORT")):
                 raise ValueError("PAPER terminal positions missing")

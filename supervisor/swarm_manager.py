@@ -343,16 +343,103 @@ async def reset_bot_state_files(ticker: str, is_paper: bool, config: dict, capit
     if old_state and (old_state.get("trailing_stop_triggered") or old_state.get("trailing_stop_violation_start", 0.0) > 0.0):
         logger.warning(f"📉 Обнаружен Trailing Stop для {ticker}. Капитал ребазирован: {config_capital} -> {final_capital}")
 
-    # Архивируем старые файлы
-    for path in [base_state_path, shadow_state_path]:
-        if path.exists():
-            archive_path = history_dir / f"archive_{ticker}_{int(time.time())}_{path.name}"
+    # Архивируем старые файлы: одно поколение на пару, атомарный claim поколения,
+    # staging per writer, публикация без перезаписи (link); stamp общий, чтобы
+    # пара не разошлась на границе секунды и не смешала сессии разных писателей
+    pair = [path for path in (base_state_path, shadow_state_path) if path.exists()]
+    if pair:
+        stamp, generation, attempts = int(time.time()), 1, 0
+        while True:
+            if generation > 128:
+                raise IOError(f"archive generation space exhausted: {ticker} {stamp}")
+            token, targets, linked = os.urandom(6).hex(), [], []
+            claim = history_dir / f".claim_{ticker}_{stamp}_{generation}.claim"
+            owned = False  # свой claim снимаем в finally; чужой не трогаем
             try:
-                shutil.copy(path, archive_path)
-                logger.info(f"💾 Archived {'paper ' if is_paper else ''}state for {ticker}: {path.name} -> {archive_path.name}")
+                for path in pair:
+                    final = history_dir / (
+                        f"archive_{ticker}_{stamp}_{path.name}" if generation == 1 else
+                        f"archive_{ticker}_{stamp}_{path.stem}_{generation}{path.suffix}")
+                    tmp_path = history_dir / f".tmp_{os.getpid()}_{token}_{final.name}.partial"
+                    targets.append((path, final, tmp_path))  # уборка staging на любой путь
+                    shutil.copy(path, tmp_path)
+                    if tmp_path.stat().st_size != path.stat().st_size:
+                        raise IOError(f"incomplete archive copy: {path.name}")
+                # Атомарный claim поколения до любого link: имя поколения выбирается
+                # без гонки, и краш с claim'ом не даст дописать чужую половину пары.
+                try:
+                    fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except FileExistsError:
+                    generation += 1  # поколение занято живым писателем или его крашем
+                    continue
+                except OSError as exc:
+                    raise OSError(
+                        f"archive generation claim unsupported on {history_dir}: {exc}"
+                    ) from exc
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(f"{os.getpid()} {token}".encode())
+                owned = True
+                if len(pair) == 1:
+                    # Легаси-orphan без claim'а (или артефакт откатa): не достраиваем
+                    # чужое поколение - комплементарное имя уже могло появиться.
+                    sibling = shadow_state_path if path is base_state_path \
+                        else base_state_path
+                    sibling_final = history_dir / (
+                        f"archive_{ticker}_{stamp}_{sibling.name}" if generation == 1 else
+                        f"archive_{ticker}_{stamp}_{sibling.stem}_{generation}{sibling.suffix}")
+                    if sibling_final.exists():
+                        generation += 1
+                        continue
+                # Пара проверяется целиком против живых файлов: если другой писатель
+                # перезаписал состояние между копиями, поколение не публикуем.
+                if any(tmp_path.read_bytes() != path.read_bytes()
+                       for path, _, tmp_path in targets):
+                    attempts += 1
+                    if attempts > 3:
+                        raise IOError(f"live pair kept changing during archive: {ticker}")
+                    continue
+                for path, final, tmp_path in targets:
+                    try:
+                        # link публикует только целый файл и не перезаписывает имя
+                        os.link(tmp_path, final)
+                    except FileExistsError:
+                        raise  # поколение занято архивом писателя без claim'а
+                    except (OSError, NotImplementedError) as exc:
+                        raise OSError(
+                            f"no-clobber archive publication unsupported on {history_dir}: {exc}"
+                        ) from exc
+                    linked.append((path, final))
+                for path, final in linked:
+                    logger.info(f"💾 Archived {'paper ' if is_paper else ''}state for {ticker}: {path.name} -> {final.name}")
+                break
+            except FileExistsError:
+                # Откат своей половины пары: поколение публикуется одним набором link
+                for _, final in linked:
+                    try:
+                        os.remove(final)
+                    except OSError:
+                        pass
+                generation += 1
             except Exception as e:
+                for _, final in linked:
+                    try:
+                        os.remove(final)
+                    except OSError:
+                        pass
                 logger.error(f"Failed to archive {path}: {e}")
                 raise
+            finally:
+                if owned:
+                    try:
+                        os.remove(claim)  # свой claim снимаем; чужой остаётся
+                    except Exception:
+                        pass  # уборка claim'а не должна маскировать ошибку архива
+                for _, _, tmp_path in targets:
+                    try:
+                        if tmp_path.exists():
+                            os.remove(tmp_path)
+                    except Exception:
+                        pass
 
     new_state = {
         "virt_qty": 0.0,
