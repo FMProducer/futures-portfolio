@@ -120,3 +120,4 @@ data/funding_*USDT_rates.json
 data/*USDT_funding_rates.json
 data/*USDT_*.feather
 btw_parity_inputs/BTWUSDT_year.feather
+*.jpg

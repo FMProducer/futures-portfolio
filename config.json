@@ -27,7 +27,7 @@
   "max_drawdown_limit": 100.0,
   "max_drawdown_cooldown_days": 365.0,
   "equity_trailing_stop_pct": 0.3,
-  "equity_trailing_stop_activation_pct": 1000000.55,
+  "equity_trailing_stop_activation_pct": 1.55,
   "equity_trailing_stop_timeout_sec": 34.454466312271094,
   "toxic_cooldown_days": 0.09014340672051,
   "use_v2_scoring": true,
@@ -42,7 +42,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": "250051.374451571460675",
+      "paper_account_free_margin": "250194.232032336838125",
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -79,7 +79,7 @@
         "net_move_window_sec": 72,
         "trend_lookback_bars": 26
       },
-      "fuse_enabled": true,
+      "fuse_enabled": false,
       "rebalance_threshold_surplus": 0.04,
       "rebalance_threshold_deficit": 0.04,
       "ticker_thresholds": {}
@@ -95,8 +95,8 @@
   "toxic_blacklist_real": {},
   "tickers": [
     "ACEUSDT",
+    "AKEUSDT",
     "BREVUSDT",
-    "GRVTUSDT",
     "HUMAUSDT",
     "IDOLUSDT",
     "IRYSUSDT",
@@ -104,13 +104,15 @@
     "SLXUSDT"
   ],
   "base_ticker": "ACEUSDT",
-  "probation_paper": {
-    "AKEUSDT": 1795989718.8636386
-  },
+  "probation_paper": {},
   "probation_real": {},
   "paper_backtest_gate": true,
   "siphoning_credits": {
-    "paper:AKEUSDT:1795859134.7278326:5": "51.374451571460675"
+    "paper:AKEUSDT:1795859134.7278326:5": "51.374451571460675",
+    "paper:IDOLUSDT:1795887678.4099:6": "35.21571815960288",
+    "paper:HUMAUSDT:1795200562.1972573:7": "33.17892095304596",
+    "paper:IDOLUSDT:1796018209.787499:3": "40.000242812929415",
+    "paper:AKEUSDT:1795990288.8082623:3": "34.462698839799195"
   },
   "funding_reserve_receipts": {}
 }

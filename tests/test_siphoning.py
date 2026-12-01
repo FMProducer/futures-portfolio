@@ -143,36 +143,55 @@ def test_cooldown_never_reinvests_safe(active):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pct", [None, 10])
 @pytest.mark.parametrize("close_fails", [False, True])
-async def test_runtime_siphon_stops_only_after_persisted_close(monkeypatch, close_fails, pct):
+async def test_runtime_siphon_stops_only_after_persisted_close(monkeypatch, tmp_path, close_fails, pct):
+    from core import funding, paper_budget
+    from core.main import emergency_stop
+
     targets={"BASE_LONG":{"share":.333,"leverage":3},"BASE_SHORT":{"share":.333,"leverage":3},
              "VIRTUAL":{"share":.334,"leverage":1}}
     positions={"TESTUSDT_LONG":3,"TESTUSDT_SHORT":3}
-    state={"virt_debt":400,"siphoning_reserve":0,"initial_tpv":1270,"reference_tpv":1270}
-    wallet={"balance":1300,"positions":deepcopy(positions),"long_entry_price":100,"short_entry_price":100}
+    opening = 1036.98
+    state={"base_ticker":"TESTUSDT","started_at":123,"virt_debt":400,"siphoning_reserve":0,
+           "initial_tpv":opening,"reference_tpv":opening}
+    wallet={"base_ticker":"TESTUSDT","balance":1300,"positions":deepcopy(positions),
+            "long_entry_price":100,"short_entry_price":100}
     if pct is not None:
         wallet["balance"] = 1200
     before=deepcopy(wallet)
     kwargs=dict(positions=positions,spot_price=110,real_equity=900,virt_debt=400,virt_qty=0,
-                base_ticker="TESTUSDT",siphoning_reserve=0,targets=targets,initial_capital=1270,
+                base_ticker="TESTUSDT",siphoning_reserve=0,targets=targets,initial_capital=opening,
                 long_entry_price=100,short_entry_price=100,last_rebalance_price=110)
     if pct is not None:
         kwargs["real_equity"] = 800
     calc=PortfolioCalculator(**kwargs)
     notifier=Mock(send_message=AsyncMock())
     events=[]
-    monkeypatch.setattr("core.funding.load_funding_state", lambda state, **kwargs: ({},{}))
-    persist=Mock(side_effect=lambda *args: events.append("persist"))
-    monkeypatch.setattr("core.funding.save_funding_boundary",persist)
+    (tmp_path / "core").mkdir()
+    config_path = str(tmp_path / "config.json")
+    state_path = str(tmp_path / "core/paper_state_TESTUSDT.json")
+    wallet_path = str(tmp_path / "core/paper_shadow_TESTUSDT.json")
+    Path(config_path).write_text('{}', encoding="utf-8")
+    paper_budget.initialize(tmp_path, 2, 1000, {})
+    paper_budget.reserve(tmp_path, "TESTUSDT", opening)
+    paper_budget.bind(tmp_path, "TESTUSDT", state)
+    save_boundary = funding.save_funding_boundary
+
+    def persist(*args):
+        events.append("persist")
+        save_boundary(*args)
+
+    monkeypatch.setattr(funding, "save_funding_boundary", persist)
     async def close(*args,**kwargs):
         events.append("close")
         if close_fails:
             raise RuntimeError("Unverified close")
+        await emergency_stop(*args, **kwargs, decision_price=110)
     stop=AsyncMock(side_effect=close)
     kill=AsyncMock(side_effect=lambda *args: events.append("kill"))
     signal=Mock(side_effect=lambda *args: events.append("signal"))
     ns=dict(state=state,paper_state=wallet,safe_calc=calc,safe_calc_kwargs=kwargs,
-            target_initial_cap=1000,initial_tpv=1000 if pct is not None else 1270,
-            reference_tpv=1270,siphoning_reserve=0,portfolio_cfg={"siphoning_pct": pct},
+            target_initial_cap=1000,initial_tpv=opening,
+            reference_tpv=opening,siphoning_reserve=0,portfolio_cfg={"siphoning_pct": pct},
             siphoning_threshold_pct=30 if pct is None else 20,
             reinvestment_ratio=None,Decimal=D,PortfolioCalculator=PortfolioCalculator,
             siphoning=siphoning,profit_budget=profit_budget,logger=Mock(),notifier=notifier,
@@ -180,8 +199,8 @@ async def test_runtime_siphon_stops_only_after_persisted_close(monkeypatch, clos
             # the SAFE cooldown deadline uses the shared stop clock: the decision bar plus whole
             # minutes, exactly like the max-drawdown, liquidation and trailing stop paths
             strategy_bar_ms=1767225720000,
-            current_config={"toxic_cooldown_days":.1},state_file_path="state",paper_state_file_path="wallet",
-            config_path="config",base_ticker="TESTUSDT",paper_mode=True,connector=Mock(),
+            current_config={"toxic_cooldown_days":.1},state_file_path=state_path,paper_state_file_path=wallet_path,
+            config_path=config_path,base_ticker="TESTUSDT",paper_mode=True,connector=Mock(),
             emergency_stop=stop,self_kill_pm2=kill,emit_signal=signal,safe_calc_res=None,cycles=3)
     code=source_block("core/main.py","                amount = siphoning.calculate_amount(safe_calc.tpv, target_initial_cap,",
                       "                # Update reporting value in summary")
@@ -192,11 +211,20 @@ async def test_runtime_siphon_stops_only_after_persisted_close(monkeypatch, clos
         assert events==["persist","close"]
         kill.assert_not_awaited()
         signal.assert_not_called()
+        assert paper_budget.read_budget(tmp_path)["allocations"] == {"TESTUSDT": opening}
     else:
         await ns["run"]()
-        assert events==["persist","close","signal","kill"]
+        assert events==["persist","close","persist","signal","kill"]
         signal.assert_called_once_with("siphon","TESTUSDT",True)
-    stop.assert_awaited_once_with(ns["connector"],"config","state","wallet",ns["logger"],
+        closed = json.loads(Path(state_path).read_text(encoding="utf-8"))
+        assert closed["initial_tpv"] == opening
+        assert closed["last_profit"] == pytest.approx(closed["last_tpv"] - opening)
+        budget = paper_budget.read_budget(tmp_path)
+        assert budget["allocations"] == {}
+        assert budget["cash"] == pytest.approx(2000 - opening + closed["last_tpv"])
+        assert paper_budget.reconcile_terminal_allocations(tmp_path) == ([], {})
+        assert paper_budget.read_budget(tmp_path) == budget
+    stop.assert_awaited_once_with(ns["connector"],config_path,state_path,wallet_path,ns["logger"],
                                  ticker_override="TESTUSDT",paper_mode=True,close_only=True)
     assert state["restart_not_before"]==1767225720+int(.1*1440)*60 and state["stop_reason"]=="siphon"
     assert state["trailing_stop_triggered"]
@@ -207,10 +235,11 @@ async def test_runtime_siphon_stops_only_after_persisted_close(monkeypatch, clos
     withdrawn = 300 if pct is None else 100
     assert wallet["balance"]==remaining and state["virt_debt"]==400-withdrawn and state["siphoning_reserve"]==withdrawn
     assert ns["safe_calc"].tpv==remaining and ns["safe_calc"].total_tpv==remaining+withdrawn
-    assert ns["safe_calc_res"]["total_pnl"]==0
+    assert ns["safe_calc_res"]["total_pnl"]==pytest.approx(remaining-opening)
     assert ns["safe_calc_res"]["val_cash"]==(700 if pct is None else 600)
-    assert state["initial_tpv"]==remaining and state["reference_tpv"]==remaining
-    assert state["last_tpv"]==remaining+withdrawn and state["last_profit"]==withdrawn
+    assert state["initial_tpv"]==state["reference_tpv"]==opening
+    assert state["last_tpv"]==remaining+withdrawn
+    assert state["last_profit"]==pytest.approx(remaining+withdrawn-opening)
     notifier.send_message.assert_awaited_once()
 
 
