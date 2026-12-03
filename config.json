@@ -42,7 +42,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": "250227.470617179214215",
+      "paper_account_free_margin": "250262.172116396925315",
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -104,7 +104,9 @@
     "SLXUSDT"
   ],
   "base_ticker": "AGTUSDT",
-  "probation_paper": {},
+  "probation_paper": {
+    "IDOLUSDT": 1796332669.6124763
+  },
   "probation_real": {},
   "paper_backtest_gate": true,
   "siphoning_credits": {
@@ -114,7 +116,8 @@
     "paper:IDOLUSDT:1796018209.787499:3": "40.000242812929415",
     "paper:AKEUSDT:1795990288.8082623:3": "34.462698839799195",
     "paper:ACEUSDT:1795861520.345194:7": "33.23858484237609",
-    "paper:ARIAUSDT:1796298654.150045:2": "32.57922623325"
+    "paper:ARIAUSDT:1796298654.150045:2": "32.57922623325",
+    "paper:IDOLUSDT:1796118290.378074:4": "34.7014992177111"
   },
   "funding_reserve_receipts": {}
 }
