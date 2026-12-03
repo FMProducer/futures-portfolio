@@ -70,3 +70,15 @@ def test_exhausted_write_and_failed_recovery_preserve_single_settlement(tmp_path
     assert saved["portfolios"][0][key] == 4997
     assert "funding_reserve_receipts" not in saved
     assert saved["funding_reserve_totals"][key] == "-3"
+
+def test_recovery_refuses_negative_virtual_without_overwriting_snapshots(tmp_path):
+    strategy, wallet = tmp_path / "strategy.json", tmp_path / "wallet.json"
+    intent = tmp_path / "strategy.json.funding_intent"
+    strategy.write_text('{"virt_debt": "0"}')
+    wallet.write_text('{"balance": 100}')
+    payload = {"strategy_state": {"virt_debt": "-1"}, "paper_wallet": {"balance": 101}}
+    intent.write_text(json.dumps(payload))
+    assert funding.recover_funding_boundary(str(strategy), str(wallet))[0] == funding.RECOVERY_FAILED
+    assert json.loads(strategy.read_text()) == {"virt_debt": "0"}
+    assert json.loads(wallet.read_text()) == {"balance": 100}
+    assert json.loads(intent.read_text()) == payload

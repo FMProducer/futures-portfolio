@@ -349,6 +349,15 @@ class BinanceConnector:
         )
         return result
 
+    async def place_ioc_order(self, symbol, side, qty, price, position_side, client_order_id):
+        # A timed-out order may already have executed, so submit only once.
+        return await asyncio.to_thread(
+            self.futures_client.futures_create_order,
+            symbol=symbol, side=side, type="LIMIT", timeInForce="IOC",
+            quantity=format(qty, "f"), price=format(price, "f"), positionSide=position_side,
+            newOrderRespType="RESULT", newClientOrderId=client_order_id,
+        )
+
     @retry_on_network_error(retries=3, delay=2.0)
     async def get_order_status(self, symbol: str, order_id: int) -> Dict:
         """Проверка статуса ордера."""

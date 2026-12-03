@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
+from core.capital import validate_virtual_balance
+
 if TYPE_CHECKING:
     pass
 
@@ -337,13 +339,13 @@ def apply_funding_paper(signed_amount: Decimal, paper_wallet: Dict,
                 ("funding_paid", "funding_from_reserve", "funding_reserve_shortfall")]
     if not amount.is_finite() or not all(value.is_finite() for value in previous) or previous[2] < 0:
         raise ValueError("Funding counters must be finite and shortfall nonnegative")
+    virtual = validate_virtual_balance(strategy_state.get("virt_debt", 0))
     if reserve_result is None:
         key = "cash_reserve_usdt" if strategy_state.get("live_funding") is not None else "paper_account_free_margin"
         reserve_result = reserve_funding(amount, strategy_state.get(key, 0))
         strategy_state[key] = json_decimal(Decimal(reserve_result["reserve_after"]))
     if Decimal(reserve_result["amount"]) != amount:
         raise ValueError("Funding reserve amount mismatch")
-    virtual = Decimal(str(strategy_state.get("virt_debt", 0)))
     strategy_state['funding_strategy_accounting'] = 'external_reserve_only'
     strategy_state["funding_paid"] = float(Decimal(str(strategy_state.get("funding_paid", 0))) - amount)
     strategy_state["funding_from_reserve"] = float(Decimal(str(strategy_state.get("funding_from_reserve", 0))) - amount)
@@ -356,9 +358,9 @@ def apply_funding_paper(signed_amount: Decimal, paper_wallet: Dict,
 def apply_funding_backtest(signed_amount: Decimal, state) -> Dict:
     """Debit or credit the external reserve without changing trading buckets."""
     amount = Decimal(str(signed_amount))
+    v_before = validate_virtual_balance(state.virt_debt)
     result = reserve_funding(amount, state.account_free_margin)
     state.account_free_margin = Decimal(result["reserve_after"])
-    v_before = state.virt_debt
     state.funding_paid -= amount
     state.funding_from_reserve -= amount
     state.funding_reserve_shortfall += Decimal(result["shortfall"])
@@ -540,6 +542,12 @@ def recover_funding_boundary(strategy_path: str, wallet_path: str
             pass
         return RECOVERY_FAILED, None, None
 
+    try:
+        validate_virtual_balance(recovered_state.get("virt_debt", 0))
+    except (ValueError, AttributeError) as error:
+        logger.critical("Funding intent has invalid strategy accounting at %s: %s", intent_path, error)
+        return RECOVERY_FAILED, None, None
+
     # Restore both files
     try:
         logger.warning("Funding recovery: restoring from WAL intent")
@@ -673,6 +681,10 @@ def live_snapshot_pair_error(strategy_path: str, wallet_path: str, ticker: str) 
         problems.append(
             f"snapshot ticker mismatch (strategy={strategy.get('base_ticker')}, "
             f"wallet={wallet.get('base_ticker')}, expected={ticker})")
+    try:
+        validate_virtual_balance(strategy.get("virt_debt", 0))
+    except ValueError as error:
+        problems.append(str(error))
     source = strategy.get("live_funding")
     if (not isinstance(source, dict) or source.get("symbol") != ticker
             or type(source.get("snapshot_ms")) is not int or source.get("snapshot_ms", 0) <= 0):

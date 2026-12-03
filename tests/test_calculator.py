@@ -81,8 +81,9 @@ def test_calculate_deviations(sample_params, targets):
     assert long_action["diff_usdt"] == pytest.approx(-6000.0)
     
     short_action = next(a for a in actions if a["symbol"] == "BTCUSDT_SHORT")
-    # Only the current 4000 CASH is spendable; a planned reduction is not a receipt.
-    assert short_action["diff_usdt"] == pytest.approx(20000.0)
+    # The executor approves the request using the balance after reductions.
+    assert short_action["diff_usdt"] == pytest.approx(24000.0)
+    assert res["available_funds"] == 4000
     
     # Virtual should not be here since 3.3% < 5%
     assert not any(a["symbol"] == "VIRTUAL" for a in actions)

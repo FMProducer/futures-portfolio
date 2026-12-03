@@ -100,13 +100,13 @@ async def test_real_paper_initial_restart_only_missing_leg():
     assert final_paper['positions']['BTCUSDT_SHORT'] > 0
     assert final_state['initial_build_pending'] is None
     assert final_state.get('cash_invariant_violation') is None
-    v = final_state['virt_debt']
+    v = Decimal(str(final_state['virt_debt']))
     calc = PortfolioCalculator(positions=final_paper['positions'], spot_price=60000.0,
-        real_equity=final_paper['balance'] - v, virt_qty=final_state['virt_qty'],
+        real_equity=Decimal(str(final_paper['balance'])) - v, virt_qty=final_state['virt_qty'],
         virt_debt=v, long_entry_price=final_paper['long_entry_price'],
         short_entry_price=final_paper['short_entry_price'], targets=portfolio['targets'],
         initial_capital=1000, base_ticker='BTCUSDT')
-    assert abs(calc.val_cash) < Decimal('1e-9'), str(calc.val_cash)
+    assert calc.val_cash == 0
     assert sum(f['type'] == 'LONG' and not f['reduce_only'] for f in result_facts) == 1, (
         'Paper restart cleared the first leg and opened LONG again; the first successful fill must survive')
     assert final_paper['balance'] == pytest.approx(

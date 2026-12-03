@@ -896,3 +896,18 @@ async def test_drawdown_closes_open_loss_from_equity_peak_before_rebalance(tmp_p
     assert len(closes) == 1 and closes[0]["bar"] == 2
     assert not any(f["bar"] >= 2 and f["trigger"] != "max_dd_stop" for f in result["fills"])
     assert result["settings"]["max_drawdown_cooldown_bars"] == 365 * 1440
+
+def test_virtual_release_moves_only_money_available_in_virtual():
+    state = BacktestState(base_ticker="BTCUSDT", initial_capital=Decimal("10"), val_cash=Decimal("7"), virt_debt=Decimal("3"))
+    assert state.release_virtual(Decimal("8")) == 3
+    assert state.virt_debt == 0 and state.val_cash == 10
+    assert state.release_virtual(Decimal("8")) == 0
+    assert state.virt_debt == 0 and state.val_cash == 10
+
+
+@pytest.mark.parametrize("method", ["release_virtual", "siphon_from_virtual", "designate_virtual", "pay_funding"])
+def test_negative_virtual_refuses_reclassification_or_funding(method):
+    state = BacktestState(base_ticker="BTCUSDT", initial_capital=Decimal("10"), val_cash=Decimal("10"), virt_debt=Decimal("-1"))
+    with pytest.raises(ValueError, match="VIRTUAL"):
+        getattr(state, method)(Decimal("8"))
+    assert state.virt_debt == -1 and state.val_cash == 10 and state.siphoning_reserve == 0

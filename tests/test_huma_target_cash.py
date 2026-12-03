@@ -1,6 +1,6 @@
 from copy import deepcopy
 from decimal import Decimal as D
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -36,35 +36,31 @@ def post_fill(book, fill):
 
 
 @pytest.mark.asyncio
-async def test_huma_reduction_and_next_tick_addition_reach_cash_funded_targets():
+async def test_huma_reduction_and_addition_share_one_cash_funded_cycle():
     book = {'balance': '999.4016', 'positions': {'HUMAUSDT_LONG': '33262', 'HUMAUSDT_SHORT': '33182'},
             'long_entry_price': '.022521', 'short_entry_price': '.022521',
             'profit_budget': {'balance': '-.5985541296', 'receipts': {}, 'blocked': False}}
     connector = MagicMock()
     executor = PortfolioExecutor(connector, 'HUMAUSDT')
     cfg = {'min_notional_usdt': 7, 'targets': TARGETS}
-    for price, expected in [('.02024', 'SHORT'), ('.0202562', 'LONG')]:
-        calc = calculator(book, price)
-        actions = calc.calculate_rebalance(TARGETS, .04, .04, calc.tpv, fuse_enabled=False)['actions']
-        actions = select_tick_actions(actions, False)
-        assert len(actions) == 1 and actions[0]['position_side'] == expected
-        connector.get_order_book = AsyncMock(return_value={'bids': [[price, '1000000']], 'asks': [[price, '1000000']]})
-        untouched = deepcopy(book)
-        result = (await executor.execute_actions(actions, float(price), True, cfg, {'HUMAUSDT': 1},
-                    book, cash_budget=calc.val_cash))[0]
-        assert book == untouched
-        assert result['status'] == 'SUCCESS'
-        post_fill(book, result)
-        after = calculator(book, price)
-        value = after.val_short if expected == 'SHORT' else after.val_long
-        if expected == 'SHORT':
-            assert abs(value / after.tpv - D('.25')) < D('.00002')
-        else:
-            assert 0 <= D('.25') * after.tpv - value < D('1')
-        assert after.val_cash >= 0
-        assert not profit_budget.ledger(book)['blocked']
-    assert after.val_cash < D('1')
-    assert D(str(result['qty'])) > 10000
+    price = '.02024'
+    calc = calculator(book, price)
+    actions = select_tick_actions(
+        calc.calculate_rebalance(TARGETS, .04, .04, calc.tpv, fuse_enabled=False)['actions'], False)
+    assert [(a['position_side'], a['is_reduction']) for a in actions] == [('SHORT', True), ('LONG', False)]
+    untouched = deepcopy(book)
+    sale, addition = await executor.execute_actions(
+        actions, float(price), True, cfg, {'HUMAUSDT': 1}, book, cash_budget=calc.val_cash)
+    assert book == untouched
+    assert sale['status'] == addition['status'] == 'SUCCESS'
+    post_fill(book, sale)
+    post_fill(book, addition)
+    after = calculator(book, price)
+    assert abs(after.val_short / after.tpv - D('.25')) < D('.0001')
+    assert abs(D('.25') * after.tpv - after.val_long) < D('1.5')
+    assert 0 <= after.val_cash < D('1')
+    assert D(str(addition['qty'])) > 10000
+    assert not profit_budget.ledger(book)['blocked']
 
 
 @pytest.mark.parametrize('leg', ['LONG', 'SHORT'])

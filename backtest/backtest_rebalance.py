@@ -22,7 +22,7 @@ try:
     from core.funding import FundingJournal, apply_funding_backtest
     from core import share_trail
     from core import profit_budget, siphoning
-    from core.capital import drawdown_threshold, trailing_stop_active
+    from core.capital import drawdown_threshold, trailing_stop_active, validate_virtual_balance
 except ImportError:
     import sys
     sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -31,7 +31,7 @@ except ImportError:
     from core.funding import FundingJournal, apply_funding_backtest
     from core import share_trail
     from core import profit_budget, siphoning
-    from core.capital import drawdown_threshold, trailing_stop_active
+    from core.capital import drawdown_threshold, trailing_stop_active, validate_virtual_balance
 
 # HTF 5m Indicator
 # Note: HTF5MIndicator and apply_variant_targets are defined in backtest/htf_5m_indicator.py
@@ -293,13 +293,14 @@ class BacktestState:
         return residual
 
     def designate_virtual(self, amount: Decimal) -> Decimal:
+        validate_virtual_balance(self.virt_debt)
         amount = min(abs(Decimal(str(amount))), max(Decimal('0'), self.val_cash))
         self.val_cash -= amount
         self.virt_debt += amount
         return amount
 
     def release_virtual(self, amount: Decimal) -> Decimal:
-        amount = min(abs(Decimal(str(amount))), self.virt_debt)
+        amount = min(abs(Decimal(str(amount))), validate_virtual_balance(self.virt_debt))
         self.virt_debt -= amount
         self.val_cash += amount
         return amount
@@ -308,7 +309,7 @@ class BacktestState:
         """SAFE siphon: VIRTUAL leg (virt_debt) pays, CASH (val_cash) and L/S untouched.
 
         Clamped to available V; the amount moves into siphoning_reserve."""
-        amount = min(abs(Decimal(str(amount))), max(Decimal('0'), self.virt_debt))
+        amount = min(abs(Decimal(str(amount))), validate_virtual_balance(self.virt_debt))
         if amount <= 0:
             return Decimal('0')
         self.virt_debt -= amount
@@ -325,7 +326,8 @@ class BacktestState:
         return pay_funding_legacy(self, amount)
 
     def get_funding_shortfall(self) -> Decimal:
-        return max(self.funding_reserve_shortfall, -self.virt_debt, Decimal(0))
+        validate_virtual_balance(self.virt_debt)
+        return self.funding_reserve_shortfall
 
     def close_position_for_funding_shortfall(
         self, leg: str, qty: Decimal, mid_price: Decimal,
@@ -1071,7 +1073,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                 spot_price=float(mid_price),
                 real_equity=float(simulated_real_equity),
                 virt_qty=float(state.virt_qty),
-                virt_debt=float(state.virt_debt),
+                virt_debt=state.virt_debt,
                 long_entry_price=float(state.long_entry_price),
                 short_entry_price=float(state.short_entry_price),
                 base_ticker=base_ticker,
@@ -1215,7 +1217,6 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                 was_initial_pending = bool(state.initial_build_pending)
                 fills_before = state.fill_count
                 tpv_before = state.get_tpv(mid_price)
-                remaining_funds = state.val_cash
                 reductions = [a for a in actions if a.get("is_reduction", False)]
                 expansions = [a for a in actions if not a.get("is_reduction", False)]
                 execution_records: List[Dict[str, Any]] = []
@@ -1286,30 +1287,31 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                                         requested_usdt=float(requested_usdt))
                         continue
 
-                    cash_before_reduction = state.val_cash
-                    if key == "BASE_LONG":
-                        exec_price, commission = sim.simulate_market_execution("SELL", qty, mid_price)
-                        realized_pnl = qty * (exec_price - state.long_entry_price)
-                        released_margin = (qty * state.long_entry_price) / state.l_lev
+                    long_leg = key == "BASE_LONG"
+                    entry = state.long_entry_price if long_leg else state.short_entry_price
+                    exec_price, commission = sim.simulate_market_execution("SELL" if long_leg else "BUY", qty, mid_price)
+                    realized_pnl = qty * (exec_price - entry) * (1 if long_leg else -1)
+                    released_margin = qty * entry / (state.l_lev if long_leg else state.s_lev)
+                    proceeds = released_margin + realized_pnl - commission
+                    if state.val_cash + proceeds < 0:
+                        record(act, "skipped", reason="reduction_would_exhaust_cash")
+                        continue
+                    if long_leg:
                         state.pos_long -= qty
-                        state.val_cash += released_margin + realized_pnl - commission
+                        state.val_cash += proceeds
                         if state.pos_long == Decimal('0'):
                             state.long_entry_price = Decimal('0')
                         state.log_fill(i, "SELL", "BASE_LONG", qty, exec_price, commission, realized_pnl,
                                        float(state.get_tpv_fast(float(mid_price))), mid_price=mid_price,
                                        leverage=lev, trigger="rebalance", cycle_id=state.cycles + 1)
                     else:
-                        exec_price, commission = sim.simulate_market_execution("BUY", qty, mid_price)
-                        realized_pnl = qty * (state.short_entry_price - exec_price)
-                        released_margin = (qty * state.short_entry_price) / state.s_lev
                         state.pos_short -= qty
-                        state.val_cash += released_margin + realized_pnl - commission
+                        state.val_cash += proceeds
                         if state.pos_short == Decimal('0'):
                             state.short_entry_price = Decimal('0')
                         state.log_fill(i, "BUY", "BASE_SHORT", qty, exec_price, commission, realized_pnl,
                                        float(state.get_tpv_fast(float(mid_price))), mid_price=mid_price,
                                        leverage=lev, trigger="rebalance", cycle_id=state.cycles + 1)
-                    remaining_funds += min(Decimal('0'), state.val_cash - cash_before_reduction)
                     state.rebalance_preferred_key = "BASE_SHORT" if key == "BASE_LONG" else "BASE_LONG"
                     record(act, "partial" if capped_by else "filled", qty * exec_price, capped_by)
                     if state.share_trail is not None:
@@ -1323,7 +1325,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                     state.check_accounting(mid_price, i, f"reduce_{key}")
 
                 expansions.sort(key=lambda x: x["key"] == "VIRTUAL")
-                remaining_funds = max(Decimal('0'), min(remaining_funds, state.val_cash))
+                remaining_funds = state.val_cash
                 building = is_initial_formation or was_initial_pending
                 if profit_budget.ledger(state.profit_book)["blocked"]:
                     remaining_funds = Decimal('0')
@@ -1342,7 +1344,8 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                         continue
 
                     if key == "VIRTUAL":
-                        designated = state.designate_virtual(min(requested_usdt, remaining_funds))
+                        act["approved_usdt"] = min(requested_usdt, remaining_funds)
+                        designated = state.designate_virtual(act["approved_usdt"])
                         if designated <= Decimal('0'):
                             state.skipped_expansions_counter += 1
                             record(act, "skipped", reason="no_free_cash")
@@ -1367,6 +1370,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                     unit_cost = exec_price / position_lev + exec_price * sim.commission_pct
                     affordable_qty = remaining_funds / unit_cost if unit_cost > 0 else Decimal('0')
                     raw_qty = requested_usdt / mid_price
+                    act["approved_usdt"] = min(raw_qty, affordable_qty) * mid_price
                     qty = quantize_qty(min(raw_qty, affordable_qty), step_size)
                     capped_by = "capped_by_free_cash" if affordable_qty < raw_qty else ""
 

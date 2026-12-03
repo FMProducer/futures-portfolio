@@ -43,9 +43,14 @@ def test_invalid_threshold(threshold, share):
 
 @pytest.mark.parametrize("equity,virtual,expected", [(1299.99,400,0),(1300,400,300),
                                                     (1318.3,400,318.3),(1300,200,200),
-                                                    (1300,0,0),(1300,-1,0)])
+                                                    (1300,0,0)])
 def test_threshold_is_inclusive_and_take_is_capped_by_virtual(equity, virtual, expected):
     assert siphoning.calculate_amount(equity,1000,virtual,30) == D(str(expected))
+
+
+def test_negative_virtual_refuses_safe_withdrawal():
+    with pytest.raises(ValueError, match="VIRTUAL"):
+        siphoning.calculate_amount(1300, 1000, -1, 30)
 
 
 @pytest.mark.parametrize("equity,virtual,pct,expected", [
@@ -204,6 +209,7 @@ async def test_runtime_siphon_stops_only_after_persisted_close(monkeypatch, tmp_
             emergency_stop=stop,self_kill_pm2=kill,emit_signal=signal,safe_calc_res=None,cycles=3)
     code=source_block("core/main.py","                amount = siphoning.calculate_amount(safe_calc.tpv, target_initial_cap,",
                       "                # Update reporting value in summary")
+    ns["json_decimal"] = funding.json_decimal
     exec("async def run():\n    global "+",".join(ns)+"\n"+textwrap.indent(code,"    "),ns)
     if close_fails:
         with pytest.raises(RuntimeError,match="Unverified close"):
