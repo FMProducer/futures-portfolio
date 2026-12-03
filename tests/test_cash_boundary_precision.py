@@ -2,7 +2,6 @@
 import ast
 from decimal import Decimal as D
 import json
-import math
 from pathlib import Path
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,6 +10,8 @@ import pytest
 
 from core.executor import PortfolioExecutor
 from core.calculator import PortfolioCalculator
+from core.funding import json_decimal
+from core.capital import validate_virtual_balance
 from test_main_coverage import M, _make_config, _make_state, _make_paper_state, _run_rebalance
 
 ROOT = Path(sys.modules[M].__file__).resolve().parents[1]
@@ -46,8 +47,8 @@ def test_saved_designation_and_calculator_keep_cash_nonnegative(sample_path):
                   and ast.unparse(node.test) == "res.get('type') == 'VIRTUAL_ORDER'")
     start = next(i for i, node in enumerate(branch.body)
                  if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == 'new_virt_debt')
-    fragment = ast.Module(body=branch.body[start:start+4], type_ignores=[])
-    context = dict(Decimal=D, math=math, state={'virt_debt': 0}, diff_usdt=capacity)
+    fragment = ast.Module(body=branch.body[start:start+3], type_ignores=[])
+    context = dict(Decimal=D, json_decimal=json_decimal, validate_virtual_balance=validate_virtual_balance, state={'virt_debt': 0}, diff_usdt=capacity)
     exec(compile(ast.fix_missing_locations(fragment), '<candidate designation>', 'exec'), context)
     stored = context['state']['virt_debt']
     assert D(str(stored)) <= capacity
@@ -55,7 +56,7 @@ def test_saved_designation_and_calculator_keep_cash_nonnegative(sample_path):
         D(str(wallet['balance'])) - D(str(stored)), state['virt_qty'],
         wallet['long_entry_price'], wallet['short_entry_price'], virt_debt=stored,
         targets=targets, base_ticker=sample['ticker'])
-    assert calc.val_cash >= 0
+    assert calc.val_cash == 0
 
 
 @pytest.mark.asyncio

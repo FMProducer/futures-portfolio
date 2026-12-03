@@ -73,8 +73,7 @@ async def test_actual_quantity_drives_fees_pnl_and_preserves_input(leg, requeste
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("budget", [None, D("0")])
-@pytest.mark.parametrize("leg", ["LONG", "SHORT"])
+@pytest.mark.parametrize("leg,budget", [("LONG", D("500")), ("SHORT", D("0"))])
 async def test_two_reductions_share_remaining_quantity(leg, budget):
     book = wallet()
     executor = PortfolioExecutor(connector())
@@ -86,25 +85,29 @@ async def test_two_reductions_share_remaining_quantity(leg, budget):
 
 
 @pytest.mark.asyncio
-async def test_expansion_waits_for_next_tick_after_capped_reduction():
+async def test_expansion_uses_only_actual_capped_reduction_proceeds():
     book = wallet()
     executor = PortfolioExecutor(connector())
-    closed, skipped = await executor.execute_actions(
+    closed, opened = await executor.execute_actions(
         [action(), action("LONG", 2000000, False)], float(PRICE), True,
         deepcopy(CFG), {"JCTUSDT": 1}, book, cash_budget=D("0"))
     assert closed["qty"] == 171096
-    assert skipped["status"] == "SKIPPED"
     proceeds = D(str(closed["qty"])) * D(str(book["short_entry_price"])) / 7
     net_pnl = D(str(closed["trade_pnl"])) - D(str(closed["commission"]))
     proceeds += net_pnl
-    book["positions"]["JCTUSDT_SHORT"] = 0
-    book["balance"] += float(net_pnl)
-    opened, = await executor.execute_actions([action("LONG", 2000000, False)], float(PRICE), True,
-                                              deepcopy(CFG), {"JCTUSDT": 1}, book, cash_budget=proceeds)
     assert opened["status"] == "SUCCESS"
     expense = D(str(opened["qty"])) * D(str(opened["price"])) / 7 + D(str(opened["commission"]))
     assert expense <= proceeds
     assert opened["qty"] < 2000000
+
+
+@pytest.mark.asyncio
+async def test_loss_making_reduction_cannot_overdraw_cash():
+    executor = PortfolioExecutor(connector())
+    fill, = await executor.execute_actions([action("LONG")], float(PRICE), True,
+        deepcopy(CFG), {"JCTUSDT": 1}, wallet(), cash_budget=D("0"))
+    assert fill["status"] == "SKIPPED"
+    assert fill["message"] == "Reduction would exhaust CASH"
 
 
 @pytest.mark.asyncio

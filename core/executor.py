@@ -1,6 +1,5 @@
 """Исполнение ордеров на Binance Futures (Hedge Mode)."""
 import logging
-import math
 import asyncio
 from copy import deepcopy
 from uuid import uuid4
@@ -10,7 +9,9 @@ from decimal import Decimal, ROUND_HALF_EVEN, getcontext, InvalidOperation
 if TYPE_CHECKING:
     from core.connector import BinanceConnector
 
+from core.capital import validate_virtual_balance
 from core.calculator import book_vwap
+from core.funding import json_decimal
 from core import profit_budget
 
 logger = logging.getLogger(__name__)
@@ -435,7 +436,7 @@ class PortfolioExecutor:
                 "type": "VIRTUAL_ORDER",
                 "status": "SUCCESS",
                 "execution_id": "virtual:" + uuid4().hex,
-                "diff_usdt": diff_usdt,
+                "diff_usdt": json_decimal(Decimal(str(diff_usdt))),
                 "side": side
             }
 
@@ -532,6 +533,12 @@ class PortfolioExecutor:
         else:
             # Real mode
             async with self.semaphore:
+                if "cash_budget" in action:
+                    return await self._execute_cash_ioc(
+                        action, base_symbol, pos_side, side, reduce_only, order_qty,
+                        portfolio_cfg, paper_state, min_notional,
+                    )
+
                 # Обеспечиваем инициализацию коннектора
                 if self.connector.client is None:
                     await self.connector.verify_connection()
@@ -600,40 +607,101 @@ class PortfolioExecutor:
                     "commission": float(commission)
                 }
 
-    async def execute_actions(self, actions: List[Dict[str, Any]], price: float, paper_mode: bool = True, portfolio_cfg: Optional[Dict[str, Any]] = None, step_sizes: Optional[Dict[str, float]] = None, paper_state: Optional[Dict] = None, cash_budget: Optional[Decimal] = None, initial_build: bool = False) -> List[Dict[str, Any]]:
+    async def _execute_cash_ioc(self, action, symbol, leg, side, reduce_only, qty, config, wallet, min_notional):
+        if not callable(getattr(type(self.connector), "place_ioc_order", None)):
+            return {"status": "SKIPPED", "message": "Adapter does not support bounded IOC execution"}
+        if leg not in ("LONG", "SHORT") or bool(action.get("is_reduction")) != reduce_only:
+            return {"status": "SKIPPED", "message": "Invalid CASH order direction"}
+        if side == "SELL" and not reduce_only:
+            return {"status": "SKIPPED", "message": "SHORT increase needs an upper execution-price bound"}
+        try:
+            exchange_info = await self.connector.get_exchange_info()
+            instrument = next(row for row in exchange_info["symbols"] if row["symbol"] == symbol)
+            if (instrument["quoteAsset"] != "USDT" or instrument["marginAsset"] != "USDT"
+                    or "LIMIT" not in instrument["orderTypes"] or "IOC" not in instrument["timeInForce"]):
+                return {"status": "SKIPPED", "message": "Instrument does not support USDT IOC execution"}
+            filters = {row["filterType"]: row for row in instrument["filters"]}
+            tick = Decimal(filters["PRICE_FILTER"]["tickSize"])
+            step = Decimal(filters["LOT_SIZE"]["stepSize"])
+            rates = await self.connector.get_commission_rates(symbol)
+            if rates["symbol"] != symbol:
+                raise ValueError("Commission symbol mismatch")
+            fees = [Decimal(rates[key]) for key in ("makerCommissionRate", "takerCommissionRate")]
+            if "rpiCommissionRate" in rates:
+                fees.append(Decimal(rates["rpiCommissionRate"]))
+            if not all(rate.is_finite() and 0 <= rate < 1 for rate in fees):
+                raise ValueError("Invalid commission rate")
+            fee = max(fees)
+            book = await self.connector.get_order_book(symbol, limit=5)
+            quote = Decimal(book["asks" if side == "BUY" else "bids"][0][0])
+            lev = Decimal(str(config.get("targets", {}).get(f"BASE_{leg}", {}).get(
+                "leverage", action.get("leverage", 1))))
+            if not all(value.is_finite() and value > 0 for value in (tick, step, quote, lev, qty)):
+                raise ValueError("Invalid CASH order bounds")
+            price = (quote / tick).to_integral_value(rounding="ROUND_FLOOR" if side == "BUY" else "ROUND_CEILING") * tick
+            if price <= 0:
+                raise ValueError("Invalid IOC price")
+            if reduce_only:
+                entry = Decimal(str(wallet.get(f"{leg.lower()}_entry_price", 0)))
+                if not entry.is_finite() or entry <= 0:
+                    raise ValueError("Unconfirmed reduction entry price")
+                # For a LONG reduction the net derivative in price is 1 - fee.
+                unit_cost = price * fee - entry / lev - (price - entry) * (1 if leg == "LONG" else -1)
+            else:
+                unit_cost = price / lev + price * fee
+            budget = action["cash_budget"]
+            if unit_cost > 0:
+                qty = min(qty, budget / unit_cost)
+            qty = (qty / step).to_integral_value(rounding="ROUND_FLOOR") * step
+            if budget < 0 or qty <= 0 or qty * unit_cost > budget or qty * price < min_notional:
+                return {"status": "SKIPPED", "message": "No affordable IOC quantity"}
+        except (KeyError, IndexError, TypeError, ValueError, InvalidOperation, StopIteration) as error:
+            return {"status": "SKIPPED", "message": f"Unverified IOC bounds: {error}"}
+
+        order = await self.connector.place_ioc_order(
+            symbol, side, qty, price, leg, action.get("client_order_id") or "reb-" + uuid4().hex)
+        executed = Decimal(order["executedQty"])
+        terminal = order.get("status") in {"FILLED", "EXPIRED", "EXPIRED_IN_MATCH", "CANCELED"}
+        if executed == 0 and terminal:
+            return {"status": "NO_ORDER", "message": "IOC completed without a fill"}
+        if not executed.is_finite() or not 0 < executed <= qty:
+            return {"status": "ERROR", "message": "Unconfirmed IOC quantity"}
+        order_id = order["orderId"]
+        avg_price = Decimal(order["avgPrice"])
+        if not avg_price.is_finite() or avg_price <= 0:
+            return {"status": "ERROR", "message": "Unconfirmed IOC execution price"}
+        try:
+            trades = await self.connector.get_order_trades(symbol, order_id)
+        except Exception:
+            logger.exception("Could not confirm IOC financials for %s order %s", symbol, order_id)
+            trades = []
+        confirmed = financials_confirmed(trades, executed)
+        commission = sum(Decimal(str(t["commission"])) for t in trades) if confirmed else Decimal(0)
+        bound_breach = ((avg_price > price if side == "BUY" else avg_price < price)
+                        or commission > executed * avg_price * fee)
+        return {
+            "status": "SUCCESS", "type": leg, "symbol": f"{symbol}_{leg}", "side": side,
+            "execution_id": f"binance:{symbol}:{order_id}", "reduce_only": reduce_only,
+            "qty": json_decimal(executed), "price": json_decimal(avg_price), "execution_pending": not terminal,
+            "financials_confirmed": confirmed, "cash_bound_breach": bound_breach,
+            "trade_pnl": json_decimal(sum(Decimal(str(t["realizedPnl"])) for t in trades)) if confirmed else 0,
+            "commission": json_decimal(commission),
+        }
+
+    async def execute_actions(self, actions: List[Dict[str, Any]], price: float, paper_mode: bool = True, portfolio_cfg: Optional[Dict[str, Any]] = None, step_sizes: Optional[Dict[str, float]] = None, paper_state: Optional[Dict] = None, cash_budget: Optional[Decimal] = None, initial_build: bool = False, virtual_balance: Decimal = Decimal("0")) -> List[Dict[str, Any]]:
         """
-        Execute reductions first, then additions funded by confirmed net sale profit.
+        Execute reductions first, then use confirmed net proceeds for additions.
         """
         if not actions:
             return []
 
+        if not paper_mode and initial_build and any(
+                action.get("position_side") == "SHORT" and not action.get("is_reduction") for action in actions):
+            return [{"status": "SKIPPED", "message": "Initial hedge needs a bounded SHORT increase"}
+                    for action in actions]
+
         if portfolio_cfg:
             portfolio_cfg["limit_order_enabled"] = False
-
-        # B7 FIX: Получаем mid_price для всех уникальных символов
-        # Это обеспечивает симметричный qty для LONG и SHORT
-        mid_prices: Dict[str, Decimal] = {}
-        fill_ratios = {}
-        for action in actions:
-            if action.get("type") == "VIRTUAL_ORDER":
-                continue
-            base_symbol = action.get("base_symbol")
-            if not base_symbol:
-                symbol = action.get("symbol", "")
-                base_symbol = symbol.split("_")[0] if "_" in symbol else symbol
-            if base_symbol and base_symbol not in mid_prices:
-                if paper_mode:
-                    mid_prices[base_symbol] = Decimal(str(price))
-                    continue
-                try:
-                    order_book = await self.connector.get_order_book(base_symbol, limit=5)
-                    best_bid = Decimal(str(order_book["bids"][0][0]))
-                    best_ask = Decimal(str(order_book["asks"][0][0]))
-                    mid_prices[base_symbol] = (best_bid + best_ask) / Decimal('2')
-                    fill_ratios[base_symbol] = {'LONG': best_ask/mid_prices[base_symbol], 'SHORT': best_bid/mid_prices[base_symbol]}
-                except Exception as e:
-                    logger.warning(f"⚠️ B7 FIX: Failed to get order_book for {base_symbol}: {e}. Falling back to mark price.")
-                    mid_prices[base_symbol] = Decimal(str(price))
 
         # Surplus-First Doctrine: Execute SELLs (reductions) before BUYs (expansions)
         reductions = [a for a in actions if a.get("is_reduction")]
@@ -649,50 +717,82 @@ class PortfolioExecutor:
         budget = Decimal(str(cash_budget)) if cash_budget is not None else Decimal('0')
         if not budget.is_finite():
             raise ValueError("Execution CASH budget must be finite")
-        wallet = Decimal(str(batch_state.get("balance", 0)))
+        virtual_balance = validate_virtual_balance(virtual_balance)
+        opening_cash_invalid = budget < 0
+        batch_halt = None
         for action in reductions + expansions:
+            if batch_halt:
+                results_map[id(action)] = {"status": "SKIPPED", "message": batch_halt}
+                continue
             approved = dict(action)
             virtual = action.get("type") == "VIRTUAL_ORDER"
+            if not paper_mode and not virtual:
+                if cash_budget is None:
+                    results_map[id(action)] = {"status": "SKIPPED", "message": "Missing REAL CASH budget"}
+                    continue
+                approved["cash_budget"] = budget
             leg = action.get("position_side", "LONG")
             symbol = action.get("base_symbol") or action.get("symbol", "").split("_")[0]
             lev = Decimal(str((portfolio_cfg or {}).get("targets", {}).get(f"BASE_{leg}", {}).get("leverage", action.get("leverage", 1))))
             if virtual:
                 lev = Decimal('1')
-            if not action.get("is_reduction"):
-                confirmed_funds = Decimal('0') if profit_budget.ledger(batch_state)["blocked"] else budget
-                fee = PAPER_COMMISSION_RATE if paper_mode else (portfolio_cfg or {}).get("fuse_gate", {}).get(leg, {}).get("taker_fee")
-                if not virtual and (fee is None or not Decimal(str(fee)).is_finite() or not 0 <= Decimal(str(fee)) < 1):
-                    results_map[id(action)] = {"status": "SKIPPED", "message": "Unconfirmed expansion commission"}
+            if virtual and action.get("is_reduction"):
+                release = min(abs(Decimal(str(action["diff_usdt"]))), virtual_balance)
+                if release <= 0:
+                    results_map[id(action)] = {"status": "SKIPPED", "message": "No VIRTUAL balance to release"}
                     continue
-                spendable = max(Decimal('0'), confirmed_funds)
-                fill_ratio = (1 + PAPER_SLIPPAGE_RATE if leg == 'LONG' else 1 - PAPER_SLIPPAGE_RATE) if paper_mode and not virtual else Decimal('1')
-                if not paper_mode and not virtual:
-                    if symbol not in fill_ratios:
-                        results_map[id(action)] = {'status': 'SKIPPED', 'message': 'Unconfirmed expansion execution price'}
-                        continue
-                    fill_ratio = fill_ratios[symbol][leg]
-                limit = spendable if virtual else spendable / (fill_ratio * (Decimal('1') / lev + Decimal(str(fee))))
-                approved["diff_usdt"] = float(min(abs(Decimal(str(action["diff_usdt"]))), limit))
-                # A rounded-up designation would spend unconfirmed CASH.
-                if virtual and Decimal(str(approved["diff_usdt"])) > min(abs(Decimal(str(action["diff_usdt"]))), limit):
-                    approved["diff_usdt"] = math.nextafter(approved["diff_usdt"], 0.0)
-                approved["approved_usdt"] = approved["diff_usdt"]
-                if approved["diff_usdt"] <= 0:
+                approved["diff_usdt"] = -release
+            if not action.get("is_reduction"):
+                if opening_cash_invalid or profit_budget.ledger(batch_state)["blocked"] or budget <= 0:
                     results_map[id(action)] = {"status": "SKIPPED", "message": "Insufficient confirmed CASH"}
                     continue
+                if paper_mode or virtual:
+                    fill_ratio = 1 + PAPER_SLIPPAGE_RATE if leg == 'LONG' else 1 - PAPER_SLIPPAGE_RATE
+                    limit = budget if virtual else budget / (fill_ratio * (1 / lev + PAPER_COMMISSION_RATE))
+                    approved["diff_usdt"] = min(abs(Decimal(str(action["diff_usdt"]))), limit)
+                    approved["approved_usdt"] = approved["diff_usdt"]
+                    if approved["diff_usdt"] <= 0:
+                        results_map[id(action)] = {"status": "SKIPPED", "message": "Insufficient confirmed CASH"}
+                        continue
             try:
-                result = await self._execute_single_action(approved, price, paper_mode, portfolio_cfg or {}, step_sizes or {}, batch_state, mid_prices)
+                result = await self._execute_single_action(approved, price, paper_mode, portfolio_cfg or {}, step_sizes or {}, batch_state, None)
             except Exception as exc:
                 result = {"status": "ERROR", "message": str(exc)}
             results_map[id(action)] = result
+            if result.get("cash_bound_breach"):
+                batch_halt = "IOC fill exceeded its price or commission bound"
+            if not paper_mode and not virtual and (
+                    result.get("status") == "ERROR" or result.get("execution_pending")
+                    or (result.get("status") == "SUCCESS" and result.get("financials_confirmed") is not True)):
+                batch_halt = "Unconfirmed IOC execution"
             if result.get("status") not in ("SUCCESS", "SUCCESS_LIMIT", "SUCCESS_FALLBACK"):
                 continue
-            if not profit_budget.record_fill(batch_state, result, lev, initial_build, require_confirmed=not paper_mode):
-                continue
             if virtual:
-                budget -= max(Decimal('0'), Decimal(str(result["diff_usdt"])))
+                transfer = Decimal(str(result["diff_usdt"]))
+                approved_transfer = Decimal(str(approved["diff_usdt"]))
+                if not transfer.is_finite() or not min(0, approved_transfer) <= transfer <= max(0, approved_transfer):
+                    results_map[id(action)] = {"status": "ERROR", "message": "VIRTUAL fill exceeds its approved transfer"}
+                    continue
+                if transfer and profit_budget.record_fill(batch_state, result, lev, initial_build):
+                    virtual_balance += transfer
+                    budget -= transfer
                 continue
             qty = Decimal(str(result.get("qty", 0)))
+            cash_delta = Decimal(str(result.get("trade_pnl", 0))) - Decimal(str(result.get("commission", 0)))
+            if result.get("reduce_only"):
+                entry = Decimal(str(batch_state.get(f"{leg.lower()}_entry_price", 0)))
+                cash_delta += qty * entry / lev
+                if paper_mode and cash_delta < 0 and budget + cash_delta < 0:
+                    results_map[id(action)] = {"status": "SKIPPED", "message": "Reduction would exhaust CASH"}
+                    continue
+            else:
+                fill_price = Decimal(str(result.get("price", price)))
+                cash_delta -= qty * fill_price / lev
+                if paper_mode and budget + cash_delta < 0:
+                    results_map[id(action)] = {"status": "SKIPPED", "message": "Addition would exhaust CASH"}
+                    continue
+            if not profit_budget.record_fill(batch_state, result, lev, initial_build, require_confirmed=not paper_mode):
+                continue
             if paper_state is not None and qty > 0:
                 leg = result.get("type", leg)
                 pos_key = result.get("symbol", f"{symbol}_{leg}")
@@ -701,19 +801,11 @@ class PortfolioExecutor:
                 if not new_qty.is_finite() or new_qty < 0:
                     raise ValueError(f"Invalid {'PAPER' if paper_mode else 'REAL'} fill quantity")
                 batch_state["positions"][pos_key] = str(new_qty)
-            fill_price = Decimal(str(result.get("price", mid_prices.get(symbol, price))))
-            commission = Decimal(str(result.get("commission", 0)))
-            pnl = Decimal(str(result.get("trade_pnl", 0)))
-            next_wallet = wallet + pnl - commission
-            cash_delta = next_wallet - wallet
-            wallet = next_wallet
-            if result.get("reduce_only"):
-                entry = Decimal(str((paper_state or {}).get(f"{leg.lower()}_entry_price", 0)))
-                budget += min(Decimal('0'), cash_delta + qty * entry / lev)
-            else:
-                budget += cash_delta - qty * fill_price / lev
-            if budget < 0:
-                logger.error("Paper execution exhausted CASH; blocking remaining increases")
+            if not profit_budget.ledger(batch_state)["blocked"]:
+                budget += cash_delta
+            if cash_delta < 0 and budget < 0:
+                batch_halt = "Confirmed fill exhausted CASH"
+                logger.error("Execution exhausted CASH; blocking remaining actions")
 
         # Dead-Leg Watchtower: detect asymmetric failures between paired legs
         ordered_results = [results_map[id(action)] for action in actions]

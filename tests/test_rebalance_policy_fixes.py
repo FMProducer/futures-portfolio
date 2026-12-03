@@ -27,7 +27,7 @@ def test_nonpositive_tpv_cannot_flip_allocation_orders(short_qty, real_equity, v
 
 
 @pytest.mark.asyncio
-async def test_backtest_virtual_release_does_not_fund_same_bar(tmp_path, monkeypatch):
+async def test_backtest_virtual_release_funds_same_bar_from_zero_opening_cash(tmp_path, monkeypatch):
     prices = [100.0] * 30
     pd.DataFrame({key: prices for key in ("open", "high", "low", "close", "volume")}).to_feather(
         tmp_path / "BTCUSDT_live.feather")
@@ -53,7 +53,10 @@ async def test_backtest_virtual_release_does_not_fund_same_bar(tmp_path, monkeyp
     assert result is not None and result["accounting_ok"]
     release = next(fill for fill in result["fills"] if fill["side"] == "RELEASE")
     added = next(fill for fill in result["fills"] if fill["leg"] == "BASE_SHORT" and not fill["initial_build"])
-    assert added["bar"] == release["bar"] + 1
+    assert result["initial_formation"]["cash"] == 0
+    assert added["bar"] == release["bar"]
+    assert result["fills"].index(release) < result["fills"].index(added)
+    assert added["qty"] * added["price"] / 3 + added["commission"] <= 100
 
 
 @pytest.mark.asyncio
@@ -108,7 +111,7 @@ def test_virtual_surplus_bypasses_asset_fuse(price):
 
 @pytest.mark.parametrize("leg", ["LONG", "SHORT"])
 @pytest.mark.parametrize("cash", [100, 500])
-def test_futures_deficit_gets_profit_budget_before_virtual(leg, cash):
+def test_futures_and_virtual_deficit_requests_reach_execution(leg, cash):
     targets = {
         "BASE_LONG": {"share": 0.35, "leverage": 1},
         "BASE_SHORT": {"share": 0.35, "leverage": 1},
@@ -125,12 +128,9 @@ def test_futures_deficit_gets_profit_budget_before_virtual(leg, cash):
     assert not any(a["is_reduction"] for a in actions)
     assert actions[0]["key"] == f"BASE_{leg}"
     required = Decimal("0.35") * calc.tpv - 100
-    assert actions[0]["approved_usdt"] == pytest.approx(float(min(required, cash)))
-    virtual = [a for a in actions if a["key"] == "VIRTUAL"]
-    if cash > required:
-        assert virtual[0]["approved_usdt"] == pytest.approx(float(Decimal(cash) - required))
-    else:
-        assert not virtual
+    assert actions[0]["requested_usdt"] == pytest.approx(float(required))
+    assert actions[1]["key"] == "VIRTUAL"
+    assert actions[1]["requested_usdt"] == pytest.approx(float(Decimal(".30") * calc.tpv - 100))
 
 
 @pytest.mark.asyncio

@@ -18,8 +18,9 @@ load_dotenv()
 from core.connector import BinanceConnector
 from core.calculator import PortfolioCalculator, select_tick_actions
 from core import backtest_rules
-from core.capital import capital_with_reserve, trailing_stop_active
+from core.capital import capital_with_reserve, trailing_stop_active, validate_virtual_balance
 from core.executor import PortfolioExecutor, PAPER_COMMISSION_RATE, PAPER_SLIPPAGE_RATE, validate_paper_positions
+from core.funding import json_decimal
 from core.notifier import TelegramNotifier
 from core.storage import safe_load_json as load_json, safe_save_json as save_json, safe_load_json_sync
 from core import share_trail, profit_budget, siphoning, funding_store
@@ -613,14 +614,15 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
         while True:
             await asyncio.sleep(86400)
 
-    if paper_mode:
-        try:
+    try:
+        validate_virtual_balance(state.get("virt_debt", 0))
+        if paper_mode:
             validate_paper_positions(paper_state)
-        except ValueError as error:
-            state["startup_blocked"] = True
-            state["startup_block_reason"] = str(error)
-            await save_json(state_file_path, state)
-            raise
+    except ValueError as error:
+        state["startup_blocked"] = True
+        state["startup_block_reason"] = str(error)
+        await save_json(state_file_path, state)
+        raise
 
     # Launch contract: after WAL recovery the expected live pair must be usable.
     # A lost, corrupt or mismatched pair blocks trading instead of degrading into
@@ -783,8 +785,8 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
             if _funding_halt_active:
                 logger.info(
                     f"Funding halt active, both legs closed — preserving "
-                    f"wallet={paper_state.get('balance', 0):.4f}, "
-                    f"V={state.get('virt_debt', 0):.4f}. Clean Slate suppressed."
+                    f"wallet={Decimal(str(paper_state.get('balance', 0))):.4f}, "
+                    f"V={Decimal(str(state.get('virt_debt', 0))):.4f}. Clean Slate suppressed."
                 )
             elif not (state.get("started_at") and float(state.get("initial_tpv", 0)) > 0):
                 _clean_balance = float(paper_state.get('balance', target_initial_cap))
@@ -1296,35 +1298,20 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                     if initial_tpv == 0:
                         # For shared accounts, we MUST use assigned initial_capital as base
                         initial_tpv = (target_initial_cap if configured_cash_reserve else
-                                       portfolio_cfg.get("initial_capital", paper_state["balance"]))
+                                       portfolio_cfg.get("initial_capital", float(paper_state["balance"])))
                         reference_tpv = initial_tpv
                         logger.info(f"Initialized TPV base: {initial_tpv:.2f} (Isolated Shadow Balance)")
 
-                    if virt_qty == 0:
+                    if (virt_qty == 0 and cycles == 0 and not state.get("initial_build_pending")
+                            and validate_virtual_balance(state.get("virt_debt", 0)) == 0
+                            and not any(positions.values())):
                         target_v_share = Decimal(str(targets["VIRTUAL"]["share"]))
-                        if target_v_share <= 0:
-                            # VIRTUAL is disabled (share=0) — skip initialization spam
-                            virt_qty = 0.0
-                            state["virt_debt"] = 0.0
-                        else:
-                            # КОРРЕКТНАЯ ИНИЦИАЛИЗАЦИЯ:
-                            # 1. Считаем сколько монет купить на целевую долю
-                            initial_cap = Decimal(str(initial_tpv))
-                            dec_price = Decimal(str(price))
-
-                            virt_qty_dec = (target_v_share * initial_cap) / dec_price
-                            virt_cost = float(virt_qty_dec * dec_price)
-
-                            # 2. Фиксируем ДОЛГ виртуальной ноги (стоимость покупки)
-                            # Мы НЕ вычитаем это из balance в paper_state, так как balance
-                            # представляет полный Wallet Balance (как на бирже).
-                            state["virt_debt"] = state.get("virt_debt", 0.0) + virt_cost
-                            state_dirty = True
-
-                            # 3. Фиксируем количество
-                            virt_qty = float(virt_qty_dec)
-
-                            logger.info(f"🚀 Initialized Virtual: {virt_qty} units (Cost: {virt_cost:.2f} USDT added to virt_debt)")
+                        virt_cost = target_v_share * Decimal(str(initial_tpv))
+                        state["virt_debt"] = json_decimal(validate_virtual_balance(virt_cost))
+                        virt_qty = float(virt_cost / Decimal(str(price)))
+                        state_dirty = True
+                        if virt_cost:
+                            logger.info(f"Initialized VIRTUAL with {virt_cost:.2f} USDT")
 
                     state.update({
                         "virt_qty": virt_qty,
@@ -1533,7 +1520,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                     spot_price=price,
                     real_equity=real_equity,
                     virt_qty=virt_qty,
-                    virt_debt=float(virt_debt),
+                    virt_debt=virt_debt,
                     base_ticker=base_ticker,
                     siphoning_reserve=siphoning_reserve,
                     targets=targets,
@@ -1725,8 +1712,9 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                             except Exception as _mc_err:
                                 logger.error(f"Predictive margin check error: {_mc_err}")
 
-                        # 1. Execute actions concurrently
-                        budget_args = {"cash_budget": calc.val_cash, "initial_build": initial_build}
+                        # Execute reductions before sizing additions.
+                        budget_args = {"cash_budget": calc.val_cash, "initial_build": initial_build,
+                                       "virtual_balance": virt_debt}
                         if not paper_mode:
                             from uuid import uuid4
                             for action in fused_actions:
@@ -1760,9 +1748,6 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                 # [V3.8.3] LOGGING & ACCOUNTING FOR VIRTUAL SPOT POSITION (1x Leverage)
                                 # -------------------------------------------------------------------------
                                 if res.get("type") == "VIRTUAL_ORDER":
-                                    if not profit_budget.record_fill(paper_state, res, 1, initial_build):
-                                        continue
-                                    paper_state_dirty = True
                                     diff_usdt = Decimal(str(res.get("diff_usdt", 0.0)))
                                     # Backtest parity: a RELEASE with no virtual balance is a
                                     # no-op and must not count as a rebalance cycle/baseline.
@@ -1772,18 +1757,16 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                             "ignored: no virtual balance"
                                         )
                                         continue
+                                    if not profit_budget.record_fill(paper_state, res, 1, initial_build):
+                                        continue
                                     any_success = True
 
                                     # [V-CASH] VIRTUAL = чистый USDT-кэш: ордер только
                                     # перекладывает метку «свободный кэш <-> V» (value-neutral).
                                     # Баланс и цена актива в это не вмешиваются.
                                     new_virt_debt = Decimal(str(state.get("virt_debt", 0.0))) + diff_usdt
-                                    if new_virt_debt < Decimal('0'):
-                                        new_virt_debt = Decimal('0')
-                                    state["virt_debt"] = float(new_virt_debt)
-                                    # Serialization must not allocate more than the exact designation.
-                                    if Decimal(str(state["virt_debt"])) > new_virt_debt:
-                                        state["virt_debt"] = math.nextafter(state["virt_debt"], 0.0)
+                                    validate_virtual_balance(new_virt_debt)
+                                    state["virt_debt"] = json_decimal(new_virt_debt)
                                     paper_state_dirty = True
                                     state_dirty = True
 
@@ -1923,7 +1906,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                         if not paper_mode:
                             await save_json(paper_state_file_path, paper_state)
                             uncertain = (profit_budget.ledger(paper_state)["blocked"] or len(exec_results) != len(fused_actions) or any(
-                                result.get("execution_pending") or result.get("status") not in
+                                result.get("execution_pending") or result.get("cash_bound_breach") or result.get("status") not in
                                 {"SUCCESS", "SUCCESS_LIMIT", "SUCCESS_FALLBACK", "SKIPPED", "NO_ORDER"}
                                 for result in exec_results))
                             if uncertain:
@@ -1943,7 +1926,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                 spot_price=price,
                                 real_equity=Decimal(str(paper_state["balance"])) - post_virt,
                                 virt_qty=virt_qty,
-                                virt_debt=float(post_virt),
+                                virt_debt=post_virt,
                                 base_ticker=base_ticker,
                                 siphoning_reserve=siphoning_reserve,
                                 targets=targets,
@@ -1986,7 +1969,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                     f"Cash invariant violated after execution: CASH={float(residual):.8f}. "
                                     "Executions saved; further increases blocked."
                                 )
-                            elif ignore_limits and missing:
+                            elif initial_build and missing:
                                 state["initial_build_pending"] = {
                                     "missing": missing,
                                     "attempts": int((state.get("initial_build_pending") or {}).get("attempts", 0)) + 1,
@@ -1998,21 +1981,12 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                     f"Initial build incomplete: missing {','.join(missing)}; "
                                     f"residual CASH={float(residual):.8f} kept for continuation."
                                 )
-                            elif ignore_limits:
+                            elif initial_build:
                                 state["initial_build_pending"] = None
                                 state.setdefault("initial_build_completed_at", time.time())
-                                keep_cash = configured_cash_reserve > 0 and float(targets["VIRTUAL"]["share"]) == 0
-                                capacity = Decimal(str(paper_state['balance']))-sum(
-                                    Decimal(str(paper_state['positions'].get(f'{base_ticker}_{leg}', 0)))
-                                    *Decimal(str(paper_state.get(f'{leg.lower()}_entry_price', 0)))
-                                    /Decimal(str(targets[f'BASE_{leg}']['leverage'])) for leg in ('LONG', 'SHORT'))
-                                allocation = post_virt if keep_cash else min(post_virt + residual, capacity)
-                                allocated = float(allocation)
-                                if Decimal(str(allocated)) > allocation:
-                                    allocated = math.nextafter(allocated, 0.0)
-                                state["virt_debt"] = allocated
+                                state["virt_debt"] = json_decimal(post_virt + residual)
                                 state_dirty = True
-                                logger.info(f"Initial residual {float(residual):.8f} USDT: {'kept in CASH' if keep_cash else 'moved to VIRTUAL'}")
+                                logger.info(f"Initial residual {float(residual):.8f} USDT moved to VIRTUAL")
 
                         if any_success:
                             if not ignore_limits:
@@ -2061,7 +2035,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                     spot_price=price,
                     real_equity=safe_real_equity_adj,
                     virt_qty=virt_qty,
-                    virt_debt=float(safe_virt_debt),
+                    virt_debt=safe_virt_debt,
                     base_ticker=base_ticker,
                     siphoning_reserve=siphoning_reserve,
                     targets=targets,
@@ -2166,8 +2140,8 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                     state.get("virt_debt", 0), siphoning_threshold_pct, reinvestment_ratio,
                     portfolio_cfg.get("siphoning_pct"))
                 if amount > Decimal('0.1'):
-                    state["virt_debt"] = float(Decimal(str(state.get("virt_debt", 0))) - amount)
-                    paper_state["balance"] = float(Decimal(str(paper_state["balance"])) - amount)
+                    state["virt_debt"] = json_decimal(Decimal(str(state.get("virt_debt", 0))) - amount)
+                    paper_state["balance"] = json_decimal(Decimal(str(paper_state["balance"])) - amount)
                     siphoning_reserve = float(Decimal(str(siphoning_reserve)) + amount)
                     profit_budget.charge(paper_state, amount)
                     if not paper_mode:

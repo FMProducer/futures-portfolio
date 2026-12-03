@@ -4,6 +4,16 @@ import math
 from decimal import Decimal, InvalidOperation
 
 
+def validate_virtual_balance(value):
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation as error:
+        raise ValueError("VIRTUAL balance must be numeric") from error
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("VIRTUAL balance must be finite and nonnegative")
+    return amount
+
+
 def trailing_stop_active(peak, initial_capital, activation_pct):
     return activation_pct == 0 or peak > initial_capital * (1 + activation_pct / 100)
 

@@ -6,6 +6,7 @@ import pytest
 
 from core import profit_budget as pb
 from core.calculator import PortfolioCalculator
+from core.connector import BinanceConnector
 from core.executor import PortfolioExecutor, financials_confirmed
 
 
@@ -64,7 +65,7 @@ def test_internal_virtual_transfer_does_not_require_exchange_trade_financials():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('opening_cash', [0, 100])
-async def test_real_virtual_release_does_not_change_same_tick_buying_budget(opening_cash):
+async def test_real_virtual_release_funds_same_tick_addition(opening_cash):
     connector = MagicMock()
     connector.get_order_book = AsyncMock(return_value={'bids': [['100', '1000']], 'asks': [['100', '1000']]})
     executor = PortfolioExecutor(connector)
@@ -74,19 +75,20 @@ async def test_real_virtual_release_does_not_change_same_tick_buying_budget(open
                fill('confirmed-buy', False, qty=1, fee=.04, financials_confirmed=True)]
     with patch.object(executor, '_execute_single_action', AsyncMock(side_effect=results)) as execute:
         actual = await executor.execute_actions([transfer, action('LONG', False, 100)], 100, False, cfg,
-            {'TESTUSDT': .001}, {'balance': 1000, 'positions': {}}, cash_budget=D(opening_cash))
+            {'TESTUSDT': .001}, {'balance': 1000, 'positions': {}}, cash_budget=D(opening_cash), virtual_balance=D('40'))
     assert actual[0]['status'] == 'SUCCESS'
-    assert actual[1]['status'] == ('SUCCESS' if opening_cash else 'SKIPPED')
-    assert execute.await_count == (2 if opening_cash else 1)
+    assert actual[1]['status'] == 'SUCCESS'
+    assert execute.await_count == 2
 
 
-def test_calculator_does_not_buy_deficit_from_large_collateral_reserve():
+def test_calculator_reports_deficit_without_counting_external_reserve_as_cash():
     targets = {'BASE_LONG': {'share': .5, 'leverage': 3},
                'BASE_SHORT': {'share': .5, 'leverage': 3}, 'VIRTUAL': {'share': 0, 'leverage': 1}}
     calc = PortfolioCalculator({'TESTUSDT_SHORT': 300}, 1, 100, 0,
         short_entry_price=1, base_ticker='TESTUSDT', targets=targets, siphoning_reserve=1000000)
     actions = calc.calculate_rebalance(targets, .04, .04, calc.tpv, fuse_enabled=False)['actions']
-    assert not any(not a['is_reduction'] for a in actions)
+    assert any(not a['is_reduction'] for a in actions)
+    assert calc.val_cash == 0
 
 
 def action(leg, reduction, amount):
@@ -170,3 +172,142 @@ async def test_unfilled_additions_do_not_advance_cycles_or_fuse_reference(tmp_pa
     assert result and result['accounting_ok']
     assert result['cycles']==len(result['rebalances'])==1
     assert len(references)==9 and set(references)=={D('100.0')}
+
+@pytest.fixture
+def ioc_connector():
+    connector = BinanceConnector.__new__(BinanceConnector)
+    connector.futures_client = MagicMock()
+    connector.get_exchange_info = AsyncMock(return_value={'symbols': [{
+        'symbol': 'TESTUSDT', 'marginAsset': 'USDT', 'quoteAsset': 'USDT',
+        'orderTypes': ['LIMIT'], 'timeInForce': ['IOC'],
+        'filters': [{'filterType': 'PRICE_FILTER', 'tickSize': '.01'},
+                    {'filterType': 'LOT_SIZE', 'stepSize': '.1'}],
+    }]})
+    connector.get_commission_rates = AsyncMock(return_value={
+        'symbol': 'TESTUSDT', 'makerCommissionRate': '.0002', 'takerCommissionRate': '.0004'})
+    connector.get_order_book = AsyncMock(return_value={'bids': [['100', '2']], 'asks': [['100', '2']]})
+    connector.get_order_trades = AsyncMock(return_value=[])
+    return connector
+
+
+IOC_CONFIG = {'targets': {'BASE_LONG': {'leverage': 2}, 'BASE_SHORT': {'leverage': 2}}}
+IOC_WALLET = {'balance': 100, 'positions': {'TESTUSDT_LONG': 2, 'TESTUSDT_SHORT': 2},
+              'long_entry_price': 100, 'short_entry_price': 100}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('leg,reduction,side,cash,executed,avg,pnl', [
+    ('LONG', False, 'BUY', '50.04', '1', '100', '0'),
+    ('LONG', True, 'SELL', '0', '.5', '110', '5'),
+    ('SHORT', True, 'BUY', '0', '.5', '90', '5'),
+    ('LONG', False, 'BUY', '50.04', '0', '0', '0'),
+])
+async def test_real_cash_ioc_has_no_market_fallback(ioc_connector, leg, reduction, side, cash, executed, avg, pnl):
+    submit = ioc_connector.futures_client.futures_create_order
+    submit.return_value = {'status': 'FILLED' if executed == '1' else 'EXPIRED',
+                           'executedQty': executed, 'avgPrice': avg, 'orderId': 7}
+    if D(executed):
+        ioc_connector.get_order_trades.return_value = [{
+            'qty': executed, 'commissionAsset': 'USDT', 'commission': str(D(executed) * D(avg) * D('.0004')),
+            'realizedPnl': pnl,
+        }]
+    executor = PortfolioExecutor(ioc_connector)
+    order = dict(action(leg, reduction, 100), client_order_id='reb-test')
+    result, = await executor.execute_actions([order], 100, False, IOC_CONFIG, paper_state=IOC_WALLET,
+                                            cash_budget=D(cash))
+    submit.assert_called_once_with(symbol='TESTUSDT', side=side, type='LIMIT', timeInForce='IOC',
+        quantity='1', price='100', positionSide=leg, newOrderRespType='RESULT', newClientOrderId='reb-test')
+    if D(executed):
+        assert result['status'] == 'SUCCESS' and not result['execution_pending']
+        assert D(str(result['qty'])) == D(executed)
+        assert D(str(result['price'])) == D(avg)
+    else:
+        assert result['status'] == 'NO_ORDER'
+        ioc_connector.get_order_trades.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('leg,reduction,cash,quote,fee,message', [
+    ('LONG', True, '0', '49', '.0004', 'No affordable IOC quantity'),
+    ('SHORT', True, '0', '151', '.0004', 'No affordable IOC quantity'),
+    ('LONG', False, '4', '100', '.0004', 'No affordable IOC quantity'),
+    ('LONG', False, '60', '100', 'NaN', 'Unverified IOC bounds'),
+    ('SHORT', False, '100', '100', '.0004', 'SHORT increase needs an upper execution-price bound'),
+])
+async def test_real_cash_ioc_rejects_unbounded_or_unaffordable_actions(
+        ioc_connector, leg, reduction, cash, quote, fee, message):
+    ioc_connector.get_order_book.return_value = {'bids': [[quote, '2']], 'asks': [[quote, '2']]}
+    ioc_connector.get_commission_rates.return_value['takerCommissionRate'] = fee
+    result, = await PortfolioExecutor(ioc_connector).execute_actions([action(leg, reduction, 100)],
+        100, False, IOC_CONFIG, paper_state=IOC_WALLET, cash_budget=D(cash))
+    assert result['status'] == 'SKIPPED'
+    assert result['message'].startswith(message)
+    ioc_connector.futures_client.futures_create_order.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_real_cash_ioc_rejects_unsupported_adapter():
+    connector = MagicMock()
+    result, = await PortfolioExecutor(connector).execute_actions([action('LONG', False, 100)],
+        100, False, IOC_CONFIG, paper_state=IOC_WALLET, cash_budget=D('60'))
+    assert result['message'] == 'Adapter does not support bounded IOC execution'
+    connector.futures_client.futures_create_order.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_expired_partial_short_reduction_and_virtual_release_fund_long_ioc(ioc_connector):
+    submit = ioc_connector.futures_client.futures_create_order
+    submit.side_effect = [
+        {'status': 'EXPIRED', 'executedQty': '.5', 'avgPrice': '100', 'orderId': 1},
+        {'status': 'FILLED', 'executedQty': '.6', 'avgPrice': '100', 'orderId': 2},
+    ]
+    ioc_connector.get_order_trades.side_effect = [
+        [{'qty': '.5', 'commissionAsset': 'USDT', 'commission': '.02', 'realizedPnl': '0'}],
+        [{'qty': '.6', 'commissionAsset': 'USDT', 'commission': '.024', 'realizedPnl': '0'}],
+    ]
+    release = dict(type='VIRTUAL_ORDER', key='VIRTUAL', diff_usdt=-10, is_reduction=True)
+    buy, sell, virtual = await PortfolioExecutor(ioc_connector).execute_actions(
+        [action('LONG', False, 100), action('SHORT', True, 100), release],
+        100, False, IOC_CONFIG, paper_state=IOC_WALLET, cash_budget=D('0'), virtual_balance=D('10'))
+    assert [call.kwargs['positionSide'] for call in submit.call_args_list] == ['SHORT', 'LONG']
+    assert submit.call_args.kwargs['quantity'] == '0.6'
+    assert buy['status'] == sell['status'] == virtual['status'] == 'SUCCESS'
+    assert D(str(virtual['diff_usdt'])) == -10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('price,fee', [(105, .04), (100, 1)])
+async def test_real_confirmed_overrun_keeps_fill_and_stops_batch(price, fee):
+    connector = MagicMock()
+    connector.get_order_book = AsyncMock(return_value={'bids': [['100', '2']], 'asks': [['100', '2']]})
+    executor = PortfolioExecutor(connector)
+    cfg = {'targets': {'BASE_LONG': {'leverage': 3}}, 'fuse_gate': {'LONG': {'taker_fee': .0004}}}
+    debit = fill('actual-buy', False, price=price, fee=fee, financials_confirmed=True)
+    transfer = dict(type='VIRTUAL_ORDER', key='VIRTUAL', diff_usdt=1, is_reduction=False)
+    with patch.object(executor, '_execute_single_action', AsyncMock(return_value=debit)) as execute:
+        actual, skipped = await executor.execute_actions([action('LONG', False, 100), transfer],
+            100, False, cfg, {'TESTUSDT': .001}, {'balance': 1000, 'positions': {}}, cash_budget=D('33.5'))
+    assert actual == debit
+    assert skipped == {'status': 'SKIPPED', 'message': 'Confirmed fill exhausted CASH'}
+    execute.assert_awaited_once()
+
+@pytest.mark.asyncio
+async def test_real_initial_hedge_skips_long_if_short_has_no_bound(ioc_connector):
+    results = await PortfolioExecutor(ioc_connector).execute_actions(
+        [action('LONG', False, 100), action('SHORT', False, 100)], 100, False,
+        IOC_CONFIG, paper_state=IOC_WALLET, cash_budget=D('200'), initial_build=True)
+    assert all(result['message'] == 'Initial hedge needs a bounded SHORT increase' for result in results)
+    ioc_connector.futures_client.futures_create_order.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_uncertain_ioc_submission_never_retries_or_falls_back(ioc_connector):
+    submit = ioc_connector.futures_client.futures_create_order
+    submit.side_effect = TimeoutError("Order status unknown")
+    results = await PortfolioExecutor(ioc_connector).execute_actions(
+        [action('SHORT', True, 100), action('LONG', True, 100)], 100, False,
+        IOC_CONFIG, paper_state=IOC_WALLET, cash_budget=D('0'))
+    assert [r['status'] for r in results] == ['ERROR', 'SKIPPED']
+    assert results[1]['message'] == 'Unconfirmed IOC execution'
+    submit.assert_called_once()
+    assert submit.call_args.kwargs['type'] == 'LIMIT'

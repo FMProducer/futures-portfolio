@@ -112,7 +112,8 @@ def reconcile_paper_gap(ticker, state, wallet):
         if entry < 0 or (quantity > 0 and entry <= 0):
             raise ValueError('PAPER gap entry price is invalid')
         equity += quantity * (price - entry) * sign
-    amount(state['virt_debt'])
+    from core.capital import validate_virtual_balance
+    validate_virtual_balance(state["virt_debt"])
     last_fill = state.get('share_trail_last_fill')
     if last_fill and (last_fill not in wallet.get('share_fill_receipts', {})
                       or wallet.get('share_trail_checkpoint', {}).get('execution_id') != last_fill):

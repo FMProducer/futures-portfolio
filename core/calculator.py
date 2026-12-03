@@ -2,6 +2,7 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple
 from decimal import Decimal, ROUND_HALF_EVEN, getcontext
 
+from core.capital import validate_virtual_balance
 from core.share_trail import FUTURES_LEGS, step as trail_step
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ class PortfolioCalculator:
             raise ValueError("Profit budget must be finite")
         self.initial_build = initial_build
         self.virt_qty = Decimal(str(virt_qty))
-        self.virt_debt = Decimal(str(virt_debt))
+        self.virt_debt = validate_virtual_balance(virt_debt)
         self.targets = targets or {}
         self.last_rebalance_price = Decimal(str(last_rebalance_price)) if last_rebalance_price > 0 else self.price
         self.min_notional = Decimal(str(min_notional))
@@ -137,7 +138,9 @@ class PortfolioCalculator:
         self.val_virt = self.virt_value
         
         # 5. Cash is the remaining liquidity (Free Wallet Balance)
-        self.val_cash = self.real_equity - (self.val_long - mtm_pnl_l) - (self.val_short - mtm_pnl_s)
+        margin_long = l_qty * self.long_entry_price / l_lev
+        margin_short = s_qty * self.short_entry_price / s_lev
+        self.val_cash = (self.real_equity + self.virt_debt) - (margin_long + margin_short) - self.virt_debt
 
         # 6. Shares calculation (Capital weights against true TPV)
         self.share_long_raw = (self.val_long / self.tpv)
@@ -417,33 +420,14 @@ class PortfolioCalculator:
             else:
                 logger.debug(f"🚫 FUSE (SURPLUS): {act['key']} blocked. Price {self.price:.6g} vs Limit {limit_price:.6g}")
 
-        available_funds = max(Decimal('0'), self.val_cash)
-        
-        # Futures deficits have first claim on limited CASH.
-        deficit_actions.sort(key=lambda x: x["key"] == "VIRTUAL")
-        
         for act in deficit_actions:
-            lev = Decimal(str(act["leverage"]))
-            
-            if available_funds <= Decimal('0'):
-                continue
-
-            fee = Decimal('0') if act['key'] == 'VIRTUAL' else self.commission_pct
-            fill_ratio = Decimal('1') if act['key'] == 'VIRTUAL' else (
-                1 + self.slippage_pct if act['key'] == 'BASE_LONG' else 1 - self.slippage_pct)
-            cash_per_usdt = fill_ratio * (1 / lev + fee)
-            actual_buy_usdt = min(abs(Decimal(str(act['diff_usdt']))), available_funds / cash_per_usdt)
-
-            if actual_buy_usdt >= min_notional or ignore_limits:
-                act["diff_usdt"] = float(abs(actual_buy_usdt))
-                act["approved_usdt"] = float(abs(actual_buy_usdt))
+            if abs(Decimal(str(act["diff_usdt"]))) >= min_notional or ignore_limits:
                 act["priority"] = 2
                 final_actions.append(act)
-                available_funds -= actual_buy_usdt * cash_per_usdt
 
         return {
             "actions": final_actions,
-            "available_funds": float(available_funds),
+            "available_funds": float(self.val_cash),
             "tpv": float(self.tpv),
             "total_tpv": float(self.total_tpv),
             "share_long_pct": float(self.share_long_pct),
@@ -454,17 +438,19 @@ class PortfolioCalculator:
 
 
 def select_tick_actions(actions, initial_build, preferred_side=None, delta_bias_side=None):
-    futures = [a for a in actions if a.get("key") in ("BASE_LONG", "BASE_SHORT")]
-    if initial_build or len({a.get("key") for a in futures}) < 2:
+    if initial_build:
         return actions
-    reductions = [a for a in futures if a.get("is_reduction")]
-    candidate_pool = reductions or futures
-    if delta_bias_side:
-        # If reducing, favor reducing the overweight leg (delta_bias_side).
-        # If expanding/adding, favor adding to the underweight leg (opposite of delta_bias_side).
-        target_leg = delta_bias_side if reductions else ("BASE_SHORT" if delta_bias_side == "BASE_LONG" else "BASE_LONG")
-        favored = next((a for a in candidate_pool if a.get("key") == target_leg), None)
-        if favored:
-            return [a for a in actions if a.get("key") not in ("BASE_LONG", "BASE_SHORT") or a is favored]
-    chosen = next((a for a in futures if not reductions and a.get("key") == preferred_side), candidate_pool[0])
-    return [a for a in actions if a.get("key") not in ("BASE_LONG", "BASE_SHORT") or a is chosen]
+    selected = []
+    for reducing in (True, False):
+        phase = [a for a in actions if bool(a.get("is_reduction")) == reducing]
+        futures = [a for a in phase if a.get("key") in ("BASE_LONG", "BASE_SHORT")]
+        if len(futures) < 2:
+            selected.extend(phase)
+            continue
+        favored = preferred_side if not reducing else None
+        if delta_bias_side:
+            favored = delta_bias_side if reducing else (
+                "BASE_SHORT" if delta_bias_side == "BASE_LONG" else "BASE_LONG")
+        chosen = next((a for a in futures if a.get("key") == favored), futures[0])
+        selected.extend(a for a in phase if a not in futures or a is chosen)
+    return selected

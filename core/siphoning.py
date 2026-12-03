@@ -2,6 +2,8 @@
 
 from decimal import Decimal
 
+from core.capital import validate_virtual_balance
+
 
 def validate_config(threshold_pct, virtual_share, reinvestment_ratio=0, siphoning_pct=None):
     threshold, share, ratio = map(Decimal, map(str, (threshold_pct, virtual_share, reinvestment_ratio or 0)))
@@ -23,6 +25,7 @@ def calculate_amount(active_equity, initial_capital, virtual_available, threshol
         active_equity, initial_capital, virtual_available, threshold_pct, reinvestment_ratio or 0)))
     if not all(v.is_finite() for v in (equity, base, virtual, threshold, ratio)) or base <= 0:
         raise ValueError("Siphoning amounts must be finite and initial capital positive")
+    validate_virtual_balance(virtual)
     if threshold == 0:
         return Decimal(0)
     profit = equity - base
@@ -35,7 +38,7 @@ def calculate_amount(active_equity, initial_capital, virtual_available, threshol
             raise ValueError("siphoning_pct must be finite and nonnegative")
         if pct > 0:
             amount = min(profit, base * pct / 100)
-    return min(max(Decimal(0), amount), max(Decimal(0), virtual))
+    return min(max(Decimal(0), amount), virtual)
 
 
 def credit_reserve(config, mode, ticker, state):

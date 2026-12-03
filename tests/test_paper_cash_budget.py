@@ -64,7 +64,7 @@ async def test_failed_reduction_creates_no_buying_budget(status):
 
 
 @pytest.mark.asyncio
-async def test_partial_reduction_proceeds_are_usable_on_the_next_tick():
+async def test_partial_reduction_funds_same_cycle():
     executor = setup_executor(1300)
     original = executor._execute_single_action
     async def partial(a, *args):
@@ -76,15 +76,11 @@ async def test_partial_reduction_proceeds_are_usable_on_the_next_tick():
         results = await executor.execute_actions([action('SHORT', 1000, True), action()],
             1300, True, CFG, {'ZECUSDT': .001},
             dict(PAPER, profit_budget={'balance': '0', 'receipts': {}, 'blocked': False}), cash_budget=D('0'))
-    assert results[0]['status'] == 'SUCCESS' and results[1]['status'] == 'SKIPPED'
+    sale, fill = results
+    assert sale['status'] == fill['status'] == 'SUCCESS'
     actual_proceeds = D('3.988') - D('.052') + D('.1') * D(str(PAPER['short_entry_price'])) / 7
-    next_state = dict(PAPER, balance=D('1000') + D('3.988') - D('.052'),
-                      positions=dict(PAPER['positions'], ZECUSDT_SHORT=.9))
-    fill, = await executor.execute_actions([action()], 1300, True, CFG, {'ZECUSDT': .001},
-                                             next_state, cash_budget=actual_proceeds)
-    assert fill['status'] == 'SUCCESS'
     cost = D(str(fill['qty'])) * D(str(fill['price'])) / 7 + D(str(fill['commission']))
-    assert cost <= actual_proceeds
+    assert 0 <= actual_proceeds - cost < D('.2')
 
 
 @pytest.mark.asyncio
@@ -109,3 +105,53 @@ async def test_normal_rebalance_unexpected_fee_records_cash_violation():
     saved = [v for p, v in saves if p == 'state.json'][-1]
     assert saved['cash_invariant_violation']['cash'] == -1
     assert saved['cash_invariant_violation']['executions'][0]['commission'] == 101
+
+@pytest.mark.asyncio
+async def test_combined_virtual_and_futures_release_fund_addition():
+    executor = setup_executor(1300)
+    transfer = dict(type='VIRTUAL_ORDER', key='VIRTUAL', diff_usdt=-40, is_reduction=True)
+    order = [action('LONG', 1000), transfer, action('SHORT', 130, True)]
+    addition, release, sale = await executor.execute_actions(
+        order, 1300, True, CFG, {'ZECUSDT': .001}, PAPER, cash_budget=D('0'), virtual_balance=D('25'))
+    assert addition['status'] == release['status'] == sale['status'] == 'SUCCESS'
+    assert D(str(release['diff_usdt'])) == -25
+    proceeds = (D('25') + D(str(sale['qty'])) * D(str(PAPER['short_entry_price'])) / 7
+                + D(str(sale['trade_pnl'])) - D(str(sale['commission'])))
+    cost = D(str(addition['qty'])) * D(str(addition['price'])) / 7 + D(str(addition['commission']))
+    assert 0 <= proceeds - cost < D('.2')
+
+@pytest.mark.asyncio
+async def test_negative_restored_cash_does_not_authorize_an_increase_in_same_batch():
+    executor = setup_executor(1300)
+    transfer = dict(type='VIRTUAL_ORDER', key='VIRTUAL', diff_usdt=-40, is_reduction=True)
+    release, addition = await executor.execute_actions(
+        [transfer, action()], 1300, True, CFG, {'ZECUSDT': .001}, PAPER,
+        cash_budget=D('-.02'), virtual_balance=D('40'))
+    assert release['status'] == 'SUCCESS'
+    assert addition['status'] == 'SKIPPED'
+
+@pytest.mark.asyncio
+async def test_virtual_release_exhausts_balance_and_second_request_has_no_fill():
+    executor = setup_executor()
+    releases = [dict(type="VIRTUAL_ORDER", key="VIRTUAL", diff_usdt=-40, is_reduction=True)
+                for _ in range(2)]
+    first, second = await executor.execute_actions(
+        releases, 1339.88, True, CFG, paper_state=PAPER, cash_budget=D("0"),
+        virtual_balance=D("1.234567890123456789"))
+    assert D(str(first["diff_usdt"])) == D("-1.234567890123456789")
+    assert second["status"] == "SKIPPED"
+
+
+@pytest.mark.asyncio
+async def test_over_release_result_cannot_create_buying_cash():
+    executor = setup_executor()
+    release = dict(type="VIRTUAL_ORDER", key="VIRTUAL", diff_usdt=-40, is_reduction=True)
+    with patch.object(executor, "_execute_single_action", AsyncMock(return_value={
+            "status": "SUCCESS", "type": "VIRTUAL_ORDER", "diff_usdt": -40,
+            "execution_id": "virtual:invalid"})) as execute:
+        bad, addition = await executor.execute_actions(
+            [release, action()], 1339.88, True, CFG, paper_state=PAPER,
+            cash_budget=D("0"), virtual_balance=D("1"))
+    assert bad["status"] == "ERROR"
+    assert addition["status"] == "SKIPPED"
+    execute.assert_awaited_once()

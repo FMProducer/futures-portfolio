@@ -420,3 +420,23 @@ async def test_resume_cash_violation_recovers_only_with_nonnegative_cash(cash):
     else:
         assert final_state["cash_invariant_violation"]["cash"] == -0.13
         executor_mock.execute_actions.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_restored_zero_virtual_is_not_initialized_again():
+    config = _blocking_config()
+    state, paper = _hedged_session()
+    state.update(virt_debt="0", virt_qty=0)
+    saves, _, _ = await author._run_rebalance(config, state, paper, loop_limit=1)
+    final = [value for path, value in saves if path == "state.json"][-1]
+    assert Decimal(str(final["virt_debt"])) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("balance", ["-0.01", "NaN", "Infinity"])
+async def test_invalid_virtual_snapshot_is_blocked_without_repair(balance):
+    config = _blocking_config()
+    state, paper = _hedged_session()
+    state["virt_debt"] = balance
+    with pytest.raises(ValueError, match="VIRTUAL"):
+        await author._run_rebalance(config, state, paper, loop_limit=1)
+    assert state["virt_debt"] == balance
