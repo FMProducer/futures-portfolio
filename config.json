@@ -27,7 +27,7 @@
   "max_drawdown_limit": 100.0,
   "max_drawdown_cooldown_days": 365.0,
   "equity_trailing_stop_pct": 0.3,
-  "equity_trailing_stop_activation_pct": 1.55,
+  "equity_trailing_stop_activation_pct": 1000000.55,
   "equity_trailing_stop_timeout_sec": 34.454466312271094,
   "toxic_cooldown_days": 0.09014340672051,
   "use_v2_scoring": true,
@@ -79,7 +79,7 @@
         "net_move_window_sec": 72,
         "trend_lookback_bars": 26
       },
-      "fuse_enabled": false,
+      "fuse_enabled": true,
       "rebalance_threshold_surplus": 0.04,
       "rebalance_threshold_deficit": 0.04,
       "ticker_thresholds": {}
@@ -94,7 +94,7 @@
   "toxic_blacklist_paper": {},
   "toxic_blacklist_real": {},
   "tickers": [
-    "AKEUSDT",
+    "AGTUSDT",
     "BREVUSDT",
     "BTWUSDT",
     "HUMAUSDT",
@@ -103,7 +103,7 @@
     "PROMUSDT",
     "SLXUSDT"
   ],
-  "base_ticker": "AKEUSDT",
+  "base_ticker": "AGTUSDT",
   "probation_paper": {},
   "probation_real": {},
   "paper_backtest_gate": true,
@@ -113,7 +113,8 @@
     "paper:HUMAUSDT:1795200562.1972573:7": "33.17892095304596",
     "paper:IDOLUSDT:1796018209.787499:3": "40.000242812929415",
     "paper:AKEUSDT:1795990288.8082623:3": "34.462698839799195",
-    "paper:ACEUSDT:1795861520.345194:7": "33.23858484237609"
+    "paper:ACEUSDT:1795861520.345194:7": "33.23858484237609",
+    "paper:ARIAUSDT:1796298654.150045:2": "32.57922623325"
   },
   "funding_reserve_receipts": {}
 }
