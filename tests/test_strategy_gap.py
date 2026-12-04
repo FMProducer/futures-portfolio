@@ -17,8 +17,10 @@ def snapshot():
 
 
 @pytest.mark.asyncio
-async def test_paper_gap_preserves_wallet_risk_and_checkpoint_then_resumes_latest_closed_minute():
+@pytest.mark.parametrize('cash_violation', [None, {'cash': -100}])
+async def test_paper_gap_preserves_wallet_risk_and_checkpoint_then_resumes_latest_closed_minute(cash_violation):
     state, wallet = snapshot()
+    state['cash_invariant_violation'] = cash_violation
     before, before_wallet = deepcopy(state), deepcopy(wallet)
     connector = Mock(get_futures_klines=AsyncMock(return_value=[
         [t, 0, 0, 0, 100 + t / 60000] for t in (120000, 180000, 240000, 300000)]))
@@ -45,7 +47,7 @@ async def test_gap_does_not_skip_real_or_unreconciled_funding(paper, model):
 
 
 @pytest.mark.parametrize('field', ['startup_blocked', 'rebalance_inflight', 'initial_build_pending',
-                                  'trailing_stop_triggered', 'paper_close_complete', 'cash_invariant_violation'])
+                                  'trailing_stop_triggered', 'paper_close_complete'])
 def test_gap_rejects_unresolved_execution(field):
     state, wallet = snapshot()
     state[field] = True

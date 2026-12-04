@@ -1,0 +1,42 @@
+{
+  "mode": "install",
+  "live_root": "C:\\Python\\Prosperous_Bot\\futures_portfolio",
+  "dry_run": false,
+  "files": [
+    {
+      "file": "supervisor/decision_recorder.py",
+      "before_sha256": "ABSENT",
+      "after_sha256": "02cbdf51b94953995865bbdbde38b7b1997d3446b18b53fce5e696ae655a87d7",
+      "bytes": 36752,
+      "action": "ADD",
+      "line_endings": null
+    },
+    {
+      "file": "supervisor/swarm_manager.py",
+      "before_sha256": "7ccbd716adac93a2066493afc094b38e79ad9dc1d81f73a892db90da5b49340f",
+      "after_sha256": "9d20993fecb5e7512e388440febdd96645cf914e2679a6eb711f97902789255a",
+      "bytes": 99876,
+      "action": "REPLACE",
+      "line_endings": "CRLF (the deployed file's convention, preserved)",
+      "before_copy": "C:\\Python\\Prosperous_Bot\\futures_portfolio\\swarm_manager.py.before"
+    }
+  ],
+  "untouched": [
+    {
+      "file": "core/main.py",
+      "sha256": "5a782ead18b32fb8f5dd197e7a53607473e6cb29d6da8d061ec0a3f6445869fb",
+      "note": "not part of the diff; the rollback does not touch it"
+    },
+    {
+      "file": "core/paper_budget.py",
+      "sha256": "fdd211996f5ff69863e6d24d5ecb89a64f3655a4a2eb484a50720db9a5c9c576",
+      "note": "not part of the diff; the rollback does not touch it"
+    },
+    {
+      "file": "config.json",
+      "sha256": "5c780eb60703ef46ff23993b3970cb4bd02e738f646a9539c8b37a50c5a00f0c",
+      "note": "not part of the diff; the rollback does not touch it"
+    }
+  ],
+  "refused": null
+}

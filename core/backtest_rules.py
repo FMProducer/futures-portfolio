@@ -92,7 +92,7 @@ def reconcile_paper_gap(ticker, state, wallet):
 
     if (not isinstance(wallet, dict) or state.get('base_ticker') != ticker or wallet.get('base_ticker') != ticker
             or any(state.get(k) for k in ('startup_blocked', 'rebalance_inflight', 'initial_build_pending',
-                                         'trailing_stop_triggered', 'paper_close_complete', 'cash_invariant_violation'))
+                                         'trailing_stop_triggered', 'paper_close_complete'))
             or state.get('status') in ('portfolio_default', 'modeled_liquidation', 'reconciliation_required')
             or (state.get('funding_halt') or {}).get('active') or (wallet.get('profit_budget') or {}).get('blocked')
             or any(e.get('status') != 'applied' for e in state.get('funding_journal', []))):

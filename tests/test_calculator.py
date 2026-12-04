@@ -62,6 +62,16 @@ def test_rounding_preserves_zero_cash(sample_params):
     assert calc.share_long_pct + calc.share_short_pct + calc.share_virt_pct == 100
 
 
+def test_negative_cash_preserves_equity_but_provides_no_funds(sample_params, targets):
+    sample_params["real_equity"] = 5000
+    calc = PortfolioCalculator(**sample_params)
+    result = calc.calculate_rebalance(targets, 0.04, 0.04, calc.tpv)
+
+    assert result["val_cash"] == -1000
+    assert result["available_funds"] == 0
+    assert result["total_tpv"] == 7000
+
+
 def test_calculate_deviations(sample_params, targets):
     calc = PortfolioCalculator(**sample_params, profit_budget=5000)
     threshold = 0.05

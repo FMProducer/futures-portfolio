@@ -1,0 +1,15 @@
+{
+  "mode": "env-setup",
+  "live_root": "C:\\Python\\Prosperous_Bot\\futures_portfolio",
+  "app": "supervisor-service",
+  "keys": [
+    "ORCA_DECISION_RECORDER_DIR",
+    "ORCA_DECISION_RECORDER_PERMISSION"
+  ],
+  "before_sha256": "761b1a4da84b47d1c3e6b4ca08f52e23a6abef00027d04e0b5ed6217ef10e552",
+  "after_sha256": "568686f11d5cb1bb1a7c2e8fada12f3e08338505d6e696bb85073aa96147c9f7",
+  "backup": "C:\\Python\\Prosperous_Bot\\futures_portfolio\\ecosystem_before.js",
+  "token_fingerprint": "b885063dd1dcec1884a946b8e8ceb941",
+  "token_printed": false,
+  "refused": null
+}

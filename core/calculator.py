@@ -427,7 +427,7 @@ class PortfolioCalculator:
 
         return {
             "actions": final_actions,
-            "available_funds": float(self.val_cash),
+            "available_funds": float(max(Decimal('0'), self.val_cash)),
             "tpv": float(self.tpv),
             "total_tpv": float(self.total_tpv),
             "share_long_pct": float(self.share_long_pct),
