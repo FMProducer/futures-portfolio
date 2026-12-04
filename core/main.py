@@ -9,23 +9,28 @@ import shutil
 from collections import deque
 from typing import Dict, List, Any
 from decimal import Decimal
+from pathlib import Path
 from dotenv import load_dotenv
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-# Load .env file
-load_dotenv()
+# Pin package imports to the selected source checkout before loading runtime settings.
+_PAPER_RUNTIME_ROOT = None
+if __name__ == "__main__" and any(arg.split("=", 1)[0] == "--paper-runtime-root" for arg in sys.argv[1:]):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    load_dotenv(dotenv_path=Path.cwd() / ".env")
+else:
+    load_dotenv()
 
 from core.connector import BinanceConnector
 from core.calculator import PortfolioCalculator, select_tick_actions
 from core import backtest_rules
-from core.capital import capital_with_reserve, trailing_stop_active, validate_virtual_balance
+from core.capital import capital_with_reserve, trailing_stop_active, validate_virtual_balance, finite_virtual_balance
 from core.executor import PortfolioExecutor, PAPER_COMMISSION_RATE, PAPER_SLIPPAGE_RATE, validate_paper_positions
 from core.funding import json_decimal
 from core.notifier import TelegramNotifier
+from core.paper_close import book_unsettled_cash_loss, settled_wallet_balance
 from core.storage import safe_load_json as load_json, safe_save_json as save_json, safe_load_json_sync
 from core import share_trail, profit_budget, siphoning, funding_store
-
-from pathlib import Path
 
 # ProcessPoolExecutor removed to reduce latency
 
@@ -38,7 +43,7 @@ def emit_signal(signal_type: str, ticker: str, is_paper: bool) -> None:
     if is_paper:
         from core.paper_budget import confirm_close
         try:
-            confirm_close(Path(__file__).resolve().parent.parent, ticker)
+            confirm_close(_PAPER_RUNTIME_ROOT or Path(__file__).resolve().parent.parent, ticker)
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             logging.error('PAPER close reconciliation required; allocation retained: %s: %s', ticker, error)
     sig_dir = Path("signals")
@@ -148,7 +153,7 @@ async def _live_fuse_fill(connector, base_ticker: str, logger: logging.Logger):
 
 
 async def _reconcile_funding_leg(connector, halt_obj, leg: str, paper_state: dict,
-                                 base_ticker: str, paper_mode: bool, logger) -> str:
+                                 base_ticker: str, paper_mode: bool, logger, state=None, targets=None) -> str:
     """Apply validated cumulative actuals; an unknown live outcome never authorizes retry."""
     if paper_mode:
         return "reissue"
@@ -234,11 +239,14 @@ async def _reconcile_funding_leg(connector, halt_obj, leg: str, paper_state: dic
         remaining_position = Decimal(str(paper_state["positions"].get(pos_key, 0))) - delta
         if remaining_position < 0:
             raise ValueError("Execution exceeds shadow position")
-        balance = Decimal(str(paper_state["balance"])) + pnl - cs.realized_pnl - commission + cs.commission
+        balance = settled_wallet_balance(paper_state) + pnl - cs.realized_pnl - commission + cs.commission
         if not balance.is_finite() or not math.isfinite(float(balance)):
             raise ValueError("Invalid wallet accounting")
         paper_state["positions"][pos_key] = float(remaining_position)
-        paper_state["balance"] = float(balance)
+        if state is not None and targets is not None:
+            book_unsettled_cash_loss(paper_state, state, base_ticker, targets, balance)
+        else:
+            paper_state["balance"] = float(balance)
         if remaining_position == 0:
             paper_state[f"{side.lower()}_entry_price"] = 0.0
             paper_state[f"{side.lower()}_liquidation_price"] = 0.0
@@ -280,7 +288,7 @@ async def _run_live_funding_closes(connector, executor, halt_obj, state, paper_s
             continue
         side = leg.split("_")[-1]
         decision = await _reconcile_funding_leg(
-            connector, halt_obj, leg, paper_state, base_ticker, False, logger)
+            connector, halt_obj, leg, paper_state, base_ticker, False, logger, state, portfolio_cfg["targets"])
         if decision == "reissue":
             if not cs.client_order_id or cs.submission_state != "ready" or cs.qty_remaining <= 0:
                 cs.status = "quarantined"
@@ -299,7 +307,11 @@ async def _run_live_funding_closes(connector, executor, halt_obj, state, paper_s
             except Exception as error:
                 logger.error(f"Funding submission outcome unknown for {leg}: {error}")
             await _reconcile_funding_leg(
-                connector, halt_obj, leg, paper_state, base_ticker, False, logger)
+                connector, halt_obj, leg, paper_state, base_ticker, False, logger, state, portfolio_cfg["targets"])
+        persist()
+    if not any(Decimal(str(q)) for q in paper_state["positions"].values()):
+        from core.paper_close import settle_terminal_loss
+        settle_terminal_loss(paper_state, state, None, f"funding:{halt_obj.event_id}", "real")
         persist()
 
 
@@ -376,7 +388,7 @@ async def _handle_liquidation_guard(
     is_paper: bool, raw_positions, paper_state, connector,
     base_ticker: str, step_sizes: dict, notifier, logger,
     reason: str = "LIQUIDATION", price_label: str = "liq_price",
-    state=None, strategy_path=None, wallet_path=None, targets=None,
+    state=None, strategy_path=None, wallet_path=None, targets=None, config_path=None,
 ):
     """
     Shared liquidation guard handler for both paper and real modes.
@@ -400,6 +412,9 @@ async def _handle_liquidation_guard(
             from core.paper_close import close_wallet
             closed = close_wallet(paper_state, base_ticker, liq_price,
                                   f"guard:{base_ticker}:{paper_state.get('balance')}", PAPER_COMMISSION_RATE, PAPER_SLIPPAGE_RATE)
+            if state is not None:
+                from core.paper_close import settle_terminal_loss
+                settle_terminal_loss(closed, state, config_path, f"guard:{state.get('started_at')}:{state.get('rebalance_cycles')}")
             paper_state.clear()
             paper_state.update(closed)
             mode_tag = "PAPER"
@@ -408,7 +423,7 @@ async def _handle_liquidation_guard(
                 raise ValueError('REAL liquidation close requires durable strategy and wallet context')
             from core.live_close import close_live_wallet
             await close_live_wallet(connector, state, paper_state, base_ticker, targets,
-                                    step_sizes, strategy_path, wallet_path, reason)
+                                    step_sizes, strategy_path, wallet_path, reason, config_path)
 
         logger.info(
             f"✅ [{'PAPER' if is_paper else 'REAL'}] Emergency closed {pos_key} "
@@ -422,6 +437,26 @@ async def _handle_liquidation_guard(
             f"{pos_key} distance {dist:.1f}% ({price_label}={liq_price:.8f})"
         )
 
+
+
+def record_bucket_normalization(state, bucket, raw, ticker, paper_mode, logger, notifier):
+    key = f"{bucket.lower()}_normalization"
+    previous = state.get(key, {})
+    if raw >= 0:
+        if previous.get("active"):
+            previous["active"] = False
+            return True
+        return False
+    if previous.get("active") and previous.get("latest_raw") == str(raw):
+        return False
+    record = (dict(previous, latest_raw=str(raw)) if previous.get("active") else
+              {"active": True, "first_raw": str(raw), "latest_raw": str(raw), "at": time.time()})
+    state[key] = record
+    if not previous.get("active"):
+        message = f"{ticker} {'PAPER' if paper_mode else 'REAL'} {bucket}={raw}; strategy bucket zeroed, underlying facts retained"
+        logger.critical(message)
+        asyncio.create_task(notifier.send_alert("EMERGENCY BUCKET NORMALIZATION", message))
+    return True
 
 @funding_store.with_connections
 async def rebalance_loop(connector: BinanceConnector, config_path: str, state_file_path: str, paper_state_file_path: str, logger: logging.Logger, ticker_override: str = None, paper_mode_override: bool = None, expect_live_snapshot: bool = False):
@@ -568,7 +603,14 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
         except ValueError as error:
             state["rebalance_inflight"]["checkpoint_error"] = str(error)
         await save_json(state_file_path, state)
-    if state.get("startup_blocked") or state.get("status") in ("portfolio_default", "modeled_liquidation", "reconciliation_required"):
+    legacy_virtual_block = False
+    if state.get("startup_block_reason") == "VIRTUAL balance must be finite and nonnegative":
+        try:
+            legacy_virtual_block = finite_virtual_balance(state.get("virt_debt", 0)) < 0
+        except ValueError:
+            pass
+    if ((state.get("startup_blocked") and (not legacy_virtual_block or state.get("rebalance_inflight")))
+            or state.get("status") in ("portfolio_default", "modeled_liquidation", "reconciliation_required")):
         _state_ticker = state.get("base_ticker", "?")
         logger.critical(
             f"🚨 [PAPER] Persisted startup_blocked for {base_ticker} "
@@ -615,7 +657,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
             await asyncio.sleep(86400)
 
     try:
-        validate_virtual_balance(state.get("virt_debt", 0))
+        raw_virtual = finite_virtual_balance(state.get("virt_debt", 0))
         if paper_mode:
             validate_paper_positions(paper_state)
     except ValueError as error:
@@ -674,6 +716,14 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
             while True:
                 await asyncio.sleep(86400)
 
+    if raw_virtual < 0:
+        record_bucket_normalization(state, "VIRTUAL", raw_virtual, base_ticker, paper_mode, logger, TelegramNotifier())
+        state["virt_debt"] = 0
+        if legacy_virtual_block:
+            state.pop("startup_blocked", None)
+            state.pop("startup_block_reason", None)
+        await save_json(state_file_path, state)
+
     if paper_state.get("live_funding_snapshot") is not None:
         source = state.get("live_funding")
         if not isinstance(source, dict) or paper_state["live_funding_snapshot"] != {
@@ -702,6 +752,10 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
         isinstance(state.get("funding_halt"), dict)
         and state.get("funding_halt", {}).get("active", False)
     )
+    if paper_state.get("unsettled_cash_loss") and not _funding_halt_active:
+        state.update(startup_blocked=True, startup_block_reason="Unsettled closing or execution loss")
+        await save_json(state_file_path, state)
+        raise ValueError("Unsettled CASH loss requires reconciliation before trading")
     if profit_budget.ledger(paper_state)["blocked"] and not _funding_halt_active:
         state["startup_blocked"] = True
         state["profit_budget_halt"] = profit_budget.ledger(paper_state).get("reason")
@@ -927,9 +981,8 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                         new_q = Decimal('0')
                         paper_state[entry_key] = 0.0
                     paper_state["positions"][pos_key] = float(new_q)
-                    paper_state["balance"] = float(
-                        (Decimal(str(paper_state["balance"])) + cp - cc)
-                        .quantize(Decimal('0.0001')))
+                    book_unsettled_cash_loss(paper_state, state, base_ticker, targets,
+                                             settled_wallet_balance(paper_state) + cp - cc)
                     leg_status = "filled" if new_q <= 0 else "partial"
                     record_close_result(halt_obj, leg, leg_status, cq,
                                          Decimal(str(cr.get("price", 0))),
@@ -946,6 +999,10 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                 journal = FundingJournal.from_list(state.get("funding_journal"), config_path=config_path, state=state)
                 save_funding_boundary(state_file_path, paper_state_file_path,
                                        state, paper_state, journal, halt_obj)
+            if not any(Decimal(str(q)) for q in paper_state["positions"].values()):
+                from core.paper_close import settle_terminal_loss
+                settle_terminal_loss(paper_state, state, config_path, f"funding:{halt_obj.event_id}")
+                save_funding_boundary(state_file_path, paper_state_file_path, state, paper_state, journal, halt_obj)
         logger.critical(f"🚨 Funding halt for {base_ticker}. Trading blocked.")
         await self_kill_pm2(base_ticker, paper_mode)
         while True:
@@ -965,8 +1022,9 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
             # Set leverage from config (targets.BASE_LONG.leverage)
             try:
                 _lev = int(targets.get("BASE_LONG", {}).get("leverage", 7))
-                await connector.set_leverage(base_ticker, _lev)
-                logger.info(f"Leverage set to {_lev}x for {base_ticker}")
+                if not any(Decimal(str(q)) for q in paper_state["positions"].values()):
+                    await connector.set_leverage(base_ticker, _lev)
+                    logger.info(f"Leverage set to {_lev}x for {base_ticker}")
             except Exception as e:
                 logger.error(f"Could not set leverage for {base_ticker}: {e}; trading refused")
                 return
@@ -1052,6 +1110,13 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                         if (candidate_portfolio.get("cash_reserve_usdt", 0) != portfolio_cfg.get("cash_reserve_usdt", 0)
                                 and not siphoning.funded_reserve_change(config, current_config)):
                             raise ValueError("Changing CASH reserve requires a funded new session")
+                        if any(
+                            Decimal(str(paper_state["positions"].get(f"{base_ticker}_{side}", 0))) > 0
+                            and Decimal(str(candidate_portfolio["targets"][f"BASE_{side}"]["leverage"]))
+                            != Decimal(str(targets[f"BASE_{side}"]["leverage"]))
+                            for side in ("LONG", "SHORT")
+                        ):
+                            raise ValueError("Changing leverage with open positions requires reconciliation")
                         portfolio_cfg = candidate_portfolio
                         targets = portfolio_cfg["targets"]
                         t_surplus = portfolio_cfg.get("rebalance_threshold_surplus", portfolio_cfg.get("rebalance_threshold", 0.02))
@@ -1141,6 +1206,12 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                         # Прибыльный бот → сохраняем накопленную прибыль
                         _rebase_target = float(state.get("last_tpv", target_initial))
                         logger.info(f"🔄 Blacklist rebase (PROFIT): {base_ticker} initial_tpv {initial_tpv} -> {_rebase_target} (last_tpv)")
+                    virtual = Decimal(str(state.get("virt_debt", 0)))
+                    if (any(Decimal(str(q)) for q in paper_state["positions"].values())
+                            or Decimal(str(_rebase_target)) < virtual):
+                        logger.error("REAL blacklist rebase would change assigned capital; reconciliation required")
+                        await asyncio.sleep(check_interval)
+                        continue
                     initial_tpv = _rebase_target
                     reference_tpv = initial_tpv
                     state["initial_tpv"] = initial_tpv
@@ -1304,9 +1375,12 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
 
                     if (virt_qty == 0 and cycles == 0 and not state.get("initial_build_pending")
                             and validate_virtual_balance(state.get("virt_debt", 0)) == 0
+                            and not state.get("virtual_normalization")
                             and not any(positions.values())):
                         target_v_share = Decimal(str(targets["VIRTUAL"]["share"]))
                         virt_cost = target_v_share * Decimal(str(initial_tpv))
+                        if virt_cost > Decimal(str(paper_state["balance"])):
+                            raise ValueError("Initial VIRTUAL designation exceeds strategy wallet")
                         state["virt_debt"] = json_decimal(validate_virtual_balance(virt_cost))
                         virt_qty = float(virt_cost / Decimal(str(price)))
                         state_dirty = True
@@ -1445,9 +1519,8 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                         paper_state[entry_key] = 0.0
                                         paper_state[f"{side.lower()}_liquidation_price"] = 0.0
                                     paper_state["positions"][pos_key] = float(new_q.quantize(Decimal('1e-8')))
-                                    paper_state["balance"] = float(
-                                        (Decimal(str(paper_state["balance"])) + cp - cc)
-                                        .quantize(Decimal('0.0001')))
+                                    book_unsettled_cash_loss(paper_state, state, base_ticker, targets,
+                                                             settled_wallet_balance(paper_state) + cp - cc)
                                     paper_state_dirty = True
                                     leg_status = "filled" if new_q <= 0 else "partial"
                                     record_close_result(halt_obj, f"BASE_{side}", leg_status,
@@ -1470,6 +1543,10 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                 save_funding_boundary(
                                     state_file_path, paper_state_file_path,
                                     state, paper_state, journal, halt_obj)
+                            if paper_mode and not any(Decimal(str(q)) for q in paper_state["positions"].values()):
+                                from core.paper_close import settle_terminal_loss
+                                settle_terminal_loss(paper_state, state, config_path, f"funding:{halt_obj.event_id}")
+                                save_funding_boundary(state_file_path, paper_state_file_path, state, paper_state, journal, halt_obj)
                             await self_kill_pm2(base_ticker, paper_mode)
                             while True:
                                 await asyncio.sleep(86400)
@@ -1597,8 +1674,14 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                 tpv_active = calc_res["tpv"]
                 actions = calc_res["actions"]
 
+                if record_bucket_normalization(state, "VIRTUAL", virt_debt, base_ticker, paper_mode, logger, notifier):
+                    state_dirty = True
+                if record_bucket_normalization(state, "CASH", calc.raw_cash, base_ticker, paper_mode, logger, notifier):
+                    state_dirty = True
+                    await save_json(state_file_path, state)
+
                 if (state.get("cash_invariant_violation")
-                        and calc.val_cash.is_finite() and calc.val_cash >= 0):
+                        and calc.raw_cash.is_finite() and calc.raw_cash >= 0):
                     logger.warning(
                         "Cash invariant restored: CASH=%s; increases unblocked. Previous violation: %s",
                         calc.val_cash, state["cash_invariant_violation"],
@@ -1712,8 +1795,9 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                             except Exception as _mc_err:
                                 logger.error(f"Predictive margin check error: {_mc_err}")
 
+                        recovering_paper_cash = paper_mode and bool(state.get("cash_invariant_violation"))
                         # Execute reductions before sizing additions.
-                        budget_args = {"cash_budget": calc.val_cash, "initial_build": initial_build,
+                        budget_args = {"cash_budget": calc.raw_cash, "initial_build": initial_build,
                                        "virtual_balance": virt_debt}
                         if not paper_mode:
                             from uuid import uuid4
@@ -1875,8 +1959,12 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                         share_trail.reset_leg(trail_state, f"BASE_{pos_side}")
                                         state_dirty = True
 
-                                current_balance = Decimal(str(paper_state["balance"]))
-                                paper_state["balance"] = float(current_balance + trade_pnl - commission)
+                                if paper_mode:
+                                    current_balance = Decimal(str(paper_state["balance"]))
+                                    paper_state["balance"] = float(current_balance + trade_pnl - commission)
+                                else:
+                                    raw_balance = settled_wallet_balance(paper_state) + trade_pnl - commission
+                                    book_unsettled_cash_loss(paper_state, state, base_ticker, targets, raw_balance)
                                 paper_state_dirty = True
                                 if trail_state is not None or paper_mode:
                                     share_trail.fill_receipt(paper_state, res, record=True)
@@ -1905,7 +1993,12 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
 
                         if not paper_mode:
                             await save_json(paper_state_file_path, paper_state)
-                            uncertain = (profit_budget.ledger(paper_state)["blocked"] or len(exec_results) != len(fused_actions) or any(
+                            unresolved = Decimal(paper_state.get("unsettled_cash_loss", "0"))
+                            if unresolved:
+                                record_bucket_normalization(
+                                    state, "CASH", -unresolved, base_ticker, paper_mode, logger, notifier)
+                            uncertain = (profit_budget.ledger(paper_state)["blocked"] or paper_state.get("unsettled_cash_loss")
+                                         or len(exec_results) != len(fused_actions) or any(
                                 result.get("execution_pending") or result.get("cash_bound_breach") or result.get("status") not in
                                 {"SUCCESS", "SUCCESS_LIMIT", "SUCCESS_FALLBACK", "SKIPPED", "NO_ORDER"}
                                 for result in exec_results))
@@ -1936,7 +2029,9 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                 last_rebalance_price=price,
                                 min_notional=active_min_notional
                             )
-                            residual = post_calc.val_cash
+                            residual = post_calc.raw_cash
+                            if record_bucket_normalization(state, "CASH", residual, base_ticker, paper_mode, logger, notifier):
+                                state_dirty = True
                             missing = [
                                 key for key in ("BASE_LONG", "BASE_SHORT")
                                 if float(targets.get(key, {}).get("share", 0)) > 0
@@ -1963,12 +2058,17 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                     "at": time.time(),
                                 }
                                 state_dirty = True
-                                await save_json(state_file_path, state)
-                                await save_json(paper_state_file_path, paper_state)
+                                if not recovering_paper_cash:
+                                    await save_json(state_file_path, state)
+                                    await save_json(paper_state_file_path, paper_state)
                                 logger.critical(
                                     f"Cash invariant violated after execution: CASH={float(residual):.8f}. "
                                     "Executions saved; further increases blocked."
                                 )
+                            elif paper_mode and not initial_build and state.get("cash_invariant_violation"):
+                                logger.warning("PAPER CASH invariant restored by confirmed reductions: CASH=%s", residual)
+                                state["cash_invariant_violation"] = None
+                                state_dirty = True
                             elif initial_build and missing:
                                 state["initial_build_pending"] = {
                                     "missing": missing,
@@ -1996,6 +2096,12 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                             state["rebalance_cycles"] = cycles
                             state_dirty = True
                             logger.info(f"🎯 Baseline Updated: Last rebalance price set to {price:.6g}")
+
+                            if recovering_paper_cash:
+                                from core.funding import load_funding_state, save_funding_boundary
+                                journal, halt = load_funding_state(state, config_path=config_path)
+                                save_funding_boundary(state_file_path, paper_state_file_path,
+                                                      state, paper_state, journal, halt)
 
                 # 3. GLOBAL SAFE SIPHONING (Runs every cycle)
                 # siphoning_reserve is local variable, but we should update state as well
@@ -2107,14 +2213,15 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                             paper_state=paper_state, connector=None,
                             base_ticker=base_ticker, step_sizes=step_sizes,
                             notifier=notifier, logger=logger,
-                            reason="PAPER COLLATERAL", price_label="price",
+                            reason="PAPER COLLATERAL", price_label="price", state=state, config_path=config_path,
                         )
                         state["initial_build_pending"] = None
                         state["trailing_stop_triggered"] = True
                         state["paper_close_complete"] = True
                         state.update(stop_reason='liquidation_guard', strategy_bar_ms=strategy_bar_ms,
                                      restart_not_before=strategy_bar_ms/1000 + int(float(current_config.get('toxic_cooldown_days', .1))*1440)*60)
-                        state["last_tpv"] = float(paper_state["balance"]) + float(state.get("siphoning_reserve", 0))
+                        from core.paper_close import terminal_equity
+                        state["last_tpv"] = float(terminal_equity(paper_state, state))
                         state["last_profit"] = state["last_tpv"] - float(state["initial_tpv"])
                         state["share_trail"] = share_trail.fresh_state()
                         state["share_trail_receipts"] = []
@@ -2223,13 +2330,16 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                     from core.paper_close import close_wallet
                                     paper_state = close_wallet(paper_state, base_ticker, price,
                                         f"trailing:{state.get('started_at')}:{cycles}", PAPER_COMMISSION_RATE, PAPER_SLIPPAGE_RATE)
+                                    from core.paper_close import settle_terminal_loss
+                                    settle_terminal_loss(paper_state, state, config_path, f"trailing:{state.get('started_at')}:{cycles}")
                                     state['paper_close_complete'] = True
                                 else:
                                     from core.live_close import close_live_wallet
                                     await close_live_wallet(connector, state, paper_state, base_ticker,
                                         targets, step_sizes, state_file_path, paper_state_file_path,
-                                        'equity_trailing_stop')
-                                tpv_total = float(paper_state['balance']) + float(state.get('siphoning_reserve', 0))
+                                        'equity_trailing_stop', config_path)
+                                from core.paper_close import terminal_equity
+                                tpv_total = float(terminal_equity(paper_state, state))
                                 state.update(last_tpv=tpv_total, last_profit=tpv_total-initial_tpv,
                                              total_pnl_pct=(tpv_total/initial_tpv-1)*100,
                                              trailing_stop_violation_start=0., share_trail=share_trail.fresh_state(),
@@ -2400,7 +2510,9 @@ async def emergency_stop(connector: BinanceConnector, config_path: str, state_fi
             close_price = wallet.get("last_price") or 1
         event = f"stop:{state['started_at']}:{state.get('rebalance_cycles', 0)}"
         wallet = close_wallet(wallet, base_ticker, close_price, event, PAPER_COMMISSION_RATE, PAPER_SLIPPAGE_RATE)
-        equity = float(wallet["balance"]) + float(state.get("siphoning_reserve", 0))
+        from core.paper_close import settle_terminal_loss, terminal_equity
+        settle_terminal_loss(wallet, state, config_path, event)
+        equity = float(terminal_equity(wallet, state))
         state.update(last_tpv=equity, last_profit=equity - float(state["initial_tpv"]),
                      paper_close_complete=True, trailing_stop_triggered=True, last_update=time.time())
         state["total_pnl_pct"] = state["last_profit"] / float(state["initial_tpv"]) * 100
@@ -2411,7 +2523,7 @@ async def emergency_stop(connector: BinanceConnector, config_path: str, state_fi
         await save_json(str(archive / f"paper_close_{base_ticker}_{state['started_at']}.json"),
                         {"state": state, "paper_state": wallet, "timestamp": time.time(), "close_event": event})
         from core.paper_budget import confirm_close
-        if (archive.parent / 'core/paper_budget.sqlite').exists():
+        if not state.get('startup_blocked') and (archive.parent / 'core/paper_budget.sqlite').exists():
             confirm_close(archive.parent, base_ticker)
         logger.info(f"PAPER CLOSE committed: {base_ticker} equity={equity:.8f} net={state['last_profit']:.8f}; opening and ATH retained")
         return
@@ -2426,12 +2538,34 @@ async def emergency_stop(connector: BinanceConnector, config_path: str, state_fi
     steps = {row["symbol"]: float(f["stepSize"]) for row in exchange_info["symbols"]
              for f in row["filters"] if f["filterType"] == "LOT_SIZE"}
     await close_live_wallet(connector, state, wallet, base_ticker, portfolio_cfg["targets"],
-                            steps, state_file_path, paper_state_file_path, "emergency_stop")
+                            steps, state_file_path, paper_state_file_path, "emergency_stop", config_path)
     state["trailing_stop_triggered"] = True
     state["share_trail"] = share_trail.fresh_state()
     journal, halt = load_funding_state(state, config_path=config_path)
     save_funding_boundary(state_file_path, paper_state_file_path, state, wallet, journal, halt)
     logger.info(f"REAL close confirmed for {base_ticker}; financial state preserved")
+
+
+def paper_runtime_paths(args):
+    """Resolve the same live PAPER files for an explicitly selected source checkout."""
+    import re
+    from filelock import FileLock
+
+    if (not args.paper or args.real or args.expect_live_snapshot or args.stop or args.wipe or args.close_only
+            or not re.fullmatch(r"[A-Z0-9]+USDT", args.ticker or "")):
+        raise ValueError("An alternate runtime root requires an explicit PAPER worker start and ticker")
+    root = Path(args.paper_runtime_root).resolve(strict=True)
+    config_path = (root / "config.json").resolve(strict=True)
+    core_dir = root / "core"
+    if root != Path.cwd().resolve() or config_path.parent != root or Path(args.config).resolve() != config_path:
+        raise ValueError("PAPER runtime root must match the working directory and its config.json")
+    if core_dir.resolve() != core_dir or not (core_dir / "paper_budget.sqlite").is_file():
+        raise ValueError("PAPER runtime requires the existing core directory and budget database")
+    state_path = core_dir / f"paper_state_{args.ticker}.json"
+    wallet_path = core_dir / f"paper_shadow_{args.ticker}.json"
+    if any(not p.is_file() or p.resolve() != p for p in (state_path, wallet_path)):
+        raise ValueError("PAPER runtime requires its existing strategy and wallet files")
+    return root, config_path, state_path, wallet_path, FileLock(str(state_path) + ".worker.lock", timeout=0)
 
 if __name__ == "__main__":
     import argparse
@@ -2453,7 +2587,25 @@ if __name__ == "__main__":
     parser.add_argument("--real", action="store_true", help="Force real mode (live) for this instance")
     parser.add_argument("--expect-live-snapshot", action="store_true",
                         help="Require a usable live snapshot pair; block startup when it is lost, corrupt or mismatched")
+    parser.add_argument("--paper-runtime-root", help="Existing PAPER runtime directory for isolated source")
     args = parser.parse_args()
+    if args.paper_runtime_root is not None:
+        import atexit
+        from filelock import Timeout
+        try:
+            _PAPER_RUNTIME_ROOT, config_path, paper_strategy, paper_wallet, paper_guard = paper_runtime_paths(args)
+            paper_guard.acquire()
+            from core.paper_budget import ticker_history
+            strategy = safe_load_json_sync(str(paper_strategy), {})
+            wallet = safe_load_json_sync(str(paper_wallet), {})
+            if (not strategy.get("started_at") or strategy.get("base_ticker") != args.ticker
+                    or wallet.get("base_ticker") != args.ticker or not isinstance(wallet.get("positions"), dict)
+                    or ticker_history(_PAPER_RUNTIME_ROOT, args.ticker)["active_session"] != str(strategy["started_at"])):
+                raise ValueError("PAPER strategy, wallet and allocation identity must agree")
+        except (OSError, ValueError, Timeout) as error:
+            parser.error(f"Cannot claim PAPER runtime: {error}")
+        atexit.register(paper_guard.release)
+        args.config = str(config_path)
     
     config_base = os.path.splitext(os.path.basename(args.config))[0]
 
@@ -2475,7 +2627,7 @@ if __name__ == "__main__":
         is_paper_instance = cfg.get("paper_mode", False)
 
     # Configure individual logger
-    log_dir = os.path.join(os.path.dirname(__file__), "logs")
+    log_dir = (_PAPER_RUNTIME_ROOT / "core" if _PAPER_RUNTIME_ROOT else Path(__file__).resolve().parent) / "logs"
     os.makedirs(log_dir, exist_ok=True)
     log_prefix = "paper" if is_paper_instance else "real"
     log_filename = f"{log_prefix}_{base_ticker}.log"
@@ -2509,7 +2661,9 @@ if __name__ == "__main__":
         while True:
             time.sleep(86400)
     
-    if is_paper_instance:
+    if _PAPER_RUNTIME_ROOT is not None:
+        instance_state_file, instance_paper_state_file = str(paper_strategy), str(paper_wallet)
+    elif is_paper_instance:
         # PAPER mode uses paper_state_*.json for primary state and paper_shadow_*.json for simulated wallet
         instance_state_file = os.path.abspath(os.path.join(os.path.dirname(__file__), f"paper_state_{base_ticker}.json"))
         instance_paper_state_file = os.path.abspath(os.path.join(os.path.dirname(__file__), f"paper_shadow_{base_ticker}.json"))

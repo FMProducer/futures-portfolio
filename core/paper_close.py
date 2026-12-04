@@ -2,6 +2,10 @@
 
 from copy import deepcopy
 from decimal import Decimal
+import logging
+
+from core.funding import json_decimal, reserve_funding
+from core.storage import update_json_sync
 
 
 def close_wallet(wallet, ticker, price, event_id, fee_rate, slippage_rate=0):
@@ -41,3 +45,71 @@ def close_wallet(wallet, ticker, price, event_id, fee_rate, slippage_rate=0):
     result["balance"] = float(balance)
     result["last_price"] = float(price)
     return result
+
+
+def book_unsettled_cash_loss(wallet, state, ticker, targets, raw_balance):
+    """Keep booked losses visible while the wallet awaits reconciliation or terminal settlement."""
+    virtual = Decimal(str(state.get("virt_debt", 0)))
+    margin = sum(
+        Decimal(str(wallet["positions"].get(f"{ticker}_{side}", 0)))
+        * Decimal(str(wallet.get(f"{side.lower()}_entry_price", 0)))
+        / Decimal(str(targets[f"BASE_{side}"]["leverage"]))
+        for side in ("LONG", "SHORT")
+    )
+    gap = virtual + margin - raw_balance
+    if gap > 0:
+        wallet["unsettled_cash_loss"] = str(gap)
+        wallet["balance"] = json_decimal(virtual + margin)
+    else:
+        wallet.pop("unsettled_cash_loss", None)
+        wallet["balance"] = json_decimal(raw_balance)
+
+
+def settled_wallet_balance(wallet):
+    return Decimal(str(wallet["balance"])) - Decimal(wallet.get("unsettled_cash_loss", "0"))
+
+
+def settle_terminal_loss(wallet, state, config_path, event, mode="paper", confirmed_available=None):
+    """Classify a confirmed flat close once; unpaid loss remains an explicit liability."""
+    virtual = Decimal(str(state.get("virt_debt", 0)))
+    raw = settled_wallet_balance(wallet)
+    if wallet.get("emergency_loss") or raw >= virtual:
+        return
+    deficit = virtual - raw
+    key = "paper_account_free_margin" if mode == "paper" else "cash_reserve_usdt"
+    identity = f"{mode}:{state.get('base_ticker')}:{event}"
+
+    def debit(config):
+        receipts = config.setdefault("emergency_margin_receipts", {})
+        if identity in receipts:
+            receipt = receipts[identity]
+            if Decimal(receipt["amount"]) != -deficit:
+                raise ValueError("Emergency margin receipt does not match confirmed loss")
+            return receipt
+        portfolio = config["portfolios"][0]
+        available = Decimal(str(portfolio.get(key, 0)))
+        if mode == "real":
+            available = min(available, confirmed_available)
+        receipt = reserve_funding(-deficit, available)
+        portfolio[key] = json_decimal(Decimal(str(portfolio.get(key, 0))) + Decimal(receipt["settled"]))
+        receipts[identity] = receipt
+        return receipt
+
+    try:
+        if config_path is None or (mode == "real" and confirmed_available is None):
+            raise ValueError("Free margin could not be verified")
+        receipt = update_json_sync(config_path, debit)
+    except Exception as error:
+        logging.getLogger(__name__).error("Emergency loss %s requires reserve reconciliation: %s", identity, error)
+        receipt = reserve_funding(-deficit, 0)
+    wallet["balance"] = json_decimal(virtual)
+    wallet.pop("unsettled_cash_loss", None)
+    wallet["emergency_loss"] = {"covered": str(-Decimal(receipt["settled"])),
+                                "uncovered": receipt["shortfall"], "event": event}
+    if Decimal(receipt["shortfall"]):
+        state.update(startup_blocked=True, startup_block_reason="Uncovered emergency closing loss")
+
+
+def terminal_equity(wallet, state):
+    liability = Decimal(wallet.get("emergency_loss", {}).get("uncovered", "0"))
+    return settled_wallet_balance(wallet) + Decimal(str(state.get("siphoning_reserve", 0))) - liability

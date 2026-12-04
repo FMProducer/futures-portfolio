@@ -129,7 +129,8 @@ def test_negative_tpv_protection():
     )
     # Negative equity must remain visible; virt_qty alone is not a USDT allocation.
     assert float(calc.tpv) == -1000.0
-    assert float(calc.val_cash) == -1000.0
+    assert calc.val_cash == 0
+    assert float(calc.raw_cash) == -1000.0
 
 def test_ignore_limits_deviation(sample_params, targets):
     params = sample_params.copy()

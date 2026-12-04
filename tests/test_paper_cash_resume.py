@@ -432,7 +432,7 @@ async def test_restored_zero_virtual_is_not_initialized_again():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("balance", ["-0.01", "NaN", "Infinity"])
+@pytest.mark.parametrize("balance", ["NaN", "Infinity"])
 async def test_invalid_virtual_snapshot_is_blocked_without_repair(balance):
     config = _blocking_config()
     state, paper = _hedged_session()
@@ -440,3 +440,95 @@ async def test_invalid_virtual_snapshot_is_blocked_without_repair(balance):
     with pytest.raises(ValueError, match="VIRTUAL"):
         await author._run_rebalance(config, state, paper, loop_limit=1)
     assert state["virt_debt"] == balance
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release,remaining", [(20, "-10"), (30, "0")])
+async def test_restored_cash_violation_tracks_confirmed_virtual_recovery(release, remaining):
+    from core.executor import PortfolioExecutor
+
+    config = _blocking_config()
+    state, paper = _hedged_session(balance=510, l_qty=.7, s_qty=.7, entry=1000, virt_debt=340, price=1340)
+    state["cash_invariant_violation"] = {"cash": -30}
+    reduction = {"type": "VIRTUAL_ORDER", "key": "VIRTUAL", "position_side": "BOTH",
+                 "diff_usdt": -release, "is_reduction": True}
+    increase = {"type": "VIRTUAL_ORDER", "key": "VIRTUAL", "position_side": "BOTH",
+                "diff_usdt": 10, "is_reduction": False}
+    executor = PortfolioExecutor(MagicMock())
+    original = PortfolioCalculator.calculate_rebalance
+
+    planned = False
+
+    def plan(calc, *args, **kwargs):
+        nonlocal planned
+        result = original(calc, *args, **kwargs)
+        result["actions"] = [reduction, increase] if calc.raw_cash < 0 and not planned else []
+        planned = True
+        return result
+
+    with patch.object(PortfolioCalculator, "calculate_rebalance", plan), \
+         patch(f"{author.M}.PortfolioExecutor", return_value=executor), \
+         patch.object(executor, "execute_actions", wraps=executor.execute_actions) as execute:
+        saves, _, _ = await author._run_rebalance(
+            config, state, paper, loop_limit=1, calculator_class=PortfolioCalculator, price=1340)
+
+    assert execute.await_args.args[0] == [reduction]
+    latest = [value for path, value in saves if path == "state.json"][-1]
+    assert Decimal(str(latest["virt_debt"])) == 340 - release
+    marker = latest["cash_invariant_violation"]
+    if Decimal(remaining) == 0:
+        assert marker is None
+    else:
+        assert Decimal(str(marker["cash"])) == Decimal(remaining)
+
+        saved_wallet = [value for path, value in saves if path == "paper_state.json"][-1]
+        old_receipts = saved_wallet["profit_budget"]["receipts"]
+        reduction["diff_usdt"] = float(remaining)
+        planned = False
+        with patch.object(PortfolioCalculator, "calculate_rebalance", plan), \
+             patch(f"{author.M}.PortfolioExecutor", return_value=executor):
+            after_restart, _, _ = await author._run_rebalance(
+                config, latest, saved_wallet, loop_limit=1,
+                calculator_class=PortfolioCalculator, price=1340)
+        final_state = [value for path, value in after_restart if path == "state.json"][-1]
+        final_wallet = [value for path, value in after_restart if path == "paper_state.json"][-1]
+        assert final_state["cash_invariant_violation"] is None
+        assert Decimal(str(final_state["virt_debt"])) == 310
+        receipts = final_wallet["profit_budget"]["receipts"]
+        assert len(receipts) == len(old_receipts) + 1
+        assert all(receipts[key] == value for key, value in old_receipts.items())
+
+@pytest.mark.asyncio
+async def test_negative_virtual_is_zeroed_once_without_creating_cash_on_restart():
+    config = _blocking_config()
+    state, paper = _hedged_session(balance=200, l_qty=.7, s_qty=.7, entry=1000, virt_debt=-30, price=1340)
+    state.update(virt_qty=0, startup_blocked=True,
+                 startup_block_reason="VIRTUAL balance must be finite and nonnegative")
+    saves, notifier, _ = await author._run_rebalance(
+        config, state, paper, loop_limit=1, calculator_class=PortfolioCalculator, price=1340)
+    final = [value for path, value in saves if path == "state.json"][-1]
+    assert final["virt_debt"] == 0
+    assert final["virtual_normalization"]["first_raw"] == "-30"
+    await __import__("asyncio").sleep(0)
+    assert sum("EMERGENCY BUCKET NORMALIZATION" in call.args for call in notifier.send_alert.await_args_list) == 1
+    assert final["last_tpv"] == pytest.approx(200)
+    restarted, _, _ = await author._run_rebalance(
+        config, final, paper, loop_limit=1, calculator_class=PortfolioCalculator, price=1340)
+    resumed = [value for path, value in restarted if path == "state.json"][-1]
+    assert resumed["virt_debt"] == 0
+    assert resumed["virtual_normalization"] == final["virtual_normalization"]
+
+@pytest.mark.asyncio
+async def test_cash_normalization_logs_each_episode_once_and_tracks_raw_value():
+    from core.main import record_bucket_normalization
+    state = {}
+    notifier = MagicMock(send_alert=AsyncMock())
+    logger = MagicMock()
+    assert record_bucket_normalization(state, "CASH", Decimal("-2"), "BTCUSDT", True, logger, notifier)
+    assert record_bucket_normalization(state, "CASH", Decimal("-1"), "BTCUSDT", True, logger, notifier)
+    assert not record_bucket_normalization(state, "CASH", Decimal("-1"), "BTCUSDT", True, logger, notifier)
+    assert state["cash_normalization"]["first_raw"] == "-2"
+    assert state["cash_normalization"]["latest_raw"] == "-1"
+    assert record_bucket_normalization(state, "CASH", Decimal("0"), "BTCUSDT", True, logger, notifier)
+    assert not state["cash_normalization"]["active"]
+    await __import__("asyncio").sleep(0)
+    notifier.send_alert.assert_awaited_once()

@@ -400,7 +400,7 @@ def _check_crash_after_fill(tmp_path, fraction):
     state_file = tmp_path / "state.json"
     paper_file = tmp_path / "paper_state.json"
     state = {
-        "base_ticker": BASE_TICKER, "virt_qty": 0.0, "virt_debt": -1.0,
+        "base_ticker": BASE_TICKER, "virt_qty": 0.0, "virt_debt": 0.0, "funding_reserve_shortfall": 1.0,
         "initial_tpv": 1000.0, "reference_tpv": 1000.0,
         "tpv_ath": 1000.0, "rebalance_cycles": 0,
         "funding_journal": [],

@@ -61,7 +61,10 @@ def reconcile(root, source, state, wallet, actual_wallet, key):
     validate(root, proof, state['base_ticker'], key)
     expected = (amount(proof['account_wallet']) + amount(wallet['balance']) - amount(proof['capital'])
                 + amount(state.get('siphoning_reserve', 0)) + amount(source.get('reserve_offset', 0))
-                - amount(state.get('funding_paid', 0)))
+                - amount(state.get('funding_paid', 0))
+                - amount(wallet.get('unsettled_cash_loss', 0))
+                - amount(wallet.get('emergency_loss', {}).get('covered', 0))
+                - amount(wallet.get('emergency_loss', {}).get('uncovered', 0)))
     if abs(amount(actual_wallet)-expected) > Decimal('.00000001'):
         raise ValueError('Shared REAL wallet has unexplained cashflows; reconciliation required')
 

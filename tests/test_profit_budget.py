@@ -175,7 +175,14 @@ async def test_unfilled_additions_do_not_advance_cycles_or_fuse_reference(tmp_pa
 
 @pytest.fixture
 def ioc_connector():
-    connector = BinanceConnector.__new__(BinanceConnector)
+    class FeeBoundedTestConnector(BinanceConnector):
+        async def ioc_commission_bound(self, symbol):
+            return (await self.get_commission_rates(symbol))["takerCommissionRate"]
+
+        async def place_fee_bounded_ioc_order(self, symbol, side, qty, price, leg, client_id, fee):
+            return await self.place_ioc_order(symbol, side, qty, price, leg, client_id)
+
+    connector = FeeBoundedTestConnector.__new__(FeeBoundedTestConnector)
     connector.futures_client = MagicMock()
     connector.get_exchange_info = AsyncMock(return_value={'symbols': [{
         'symbol': 'TESTUSDT', 'marginAsset': 'USDT', 'quoteAsset': 'USDT',
@@ -311,3 +318,15 @@ async def test_uncertain_ioc_submission_never_retries_or_falls_back(ioc_connecto
     assert results[1]['message'] == 'Unconfirmed IOC execution'
     submit.assert_called_once()
     assert submit.call_args.kwargs['type'] == 'LIMIT'
+
+@pytest.mark.asyncio
+async def test_binance_fee_quote_cannot_authorize_an_exact_budget_order():
+    connector = BinanceConnector.__new__(BinanceConnector)
+    connector.futures_client = MagicMock()
+    connector.get_commission_rates = AsyncMock(side_effect=[{"takerCommissionRate": ".0004"},
+                                                            {"takerCommissionRate": ".0005"}])
+    result, = await PortfolioExecutor(connector).execute_actions([action("LONG", False, 100)],
+        100, False, IOC_CONFIG, paper_state=IOC_WALLET, cash_budget=D("50.04"))
+    assert result["message"] == "Adapter cannot enforce an IOC commission bound"
+    connector.get_commission_rates.assert_not_awaited()
+    connector.futures_client.futures_create_order.assert_not_called()

@@ -4,12 +4,19 @@ import math
 from decimal import Decimal, InvalidOperation
 
 
-def validate_virtual_balance(value):
+def finite_virtual_balance(value):
     try:
         amount = Decimal(str(value))
     except InvalidOperation as error:
         raise ValueError("VIRTUAL balance must be numeric") from error
-    if not amount.is_finite() or amount < 0:
+    if not amount.is_finite():
+        raise ValueError("VIRTUAL balance must be finite and nonnegative")
+    return amount
+
+
+def validate_virtual_balance(value):
+    amount = finite_virtual_balance(value)
+    if amount < 0:
         raise ValueError("VIRTUAL balance must be finite and nonnegative")
     return amount
 

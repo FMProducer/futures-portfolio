@@ -162,6 +162,10 @@ class BacktestState:
     initial_capital: Decimal
     base_ticker: str
     val_cash: Decimal
+    cash_normalization_liability: Decimal = Decimal('0')
+    virtual_normalization_liability: Decimal = Decimal('0')
+    emergency_margin_used: Decimal = Decimal('0')
+    emergency_loss_uncovered: Decimal = Decimal('0')
     account_free_margin: Decimal = Decimal('0')  # external account free margin; backs the liquidation model, excluded from portfolio TPV
     pos_long: Decimal = Decimal('0')
     pos_short: Decimal = Decimal('0')
@@ -237,7 +241,7 @@ class BacktestState:
 
     def get_tpv(self, price: Decimal) -> Decimal:
         # VIRTUAL is a separate cash bucket, so its value is added back and never revalued.
-        return self.val_cash + self.margin_long() + self.margin_short() + self.unrealized(price) + self.virt_debt
+        return self.val_cash + self.margin_long() + self.margin_short() + self.unrealized(price) + self.virt_debt - self.emergency_loss_uncovered - self.cash_normalization_liability - self.virtual_normalization_liability
 
     def get_tpv_fast(self, price: float) -> float:
         pos_l = float(self.pos_long)
@@ -251,17 +255,30 @@ class BacktestState:
         upnl_s = pos_s * (s_entry - p) if pos_s > 0 else 0.0
         m_l = (pos_l * l_entry) / float(self.l_lev) if pos_l > 0 else 0.0
         m_s = (pos_s * s_entry) / float(self.s_lev) if pos_s > 0 else 0.0
-        return cash + m_l + upnl_l + m_s + upnl_s + float(self.virt_debt)
+        return cash + m_l + upnl_l + m_s + upnl_s + float(self.virt_debt - self.emergency_loss_uncovered - self.cash_normalization_liability - self.virtual_normalization_liability)
 
     def accounting_equity(self, price: Decimal) -> Decimal:
         base = self.initial_capital if self.ledger_base is None else self.ledger_base
         return (base + self.realized_total + self.unrealized(price)
-                - self.commission_paid - self.liquidation_loss_total)
+                - self.commission_paid - self.liquidation_loss_total + self.emergency_margin_used)
 
     def accounting_residual(self, price: Decimal) -> Decimal:
         return (self.get_tpv(price) + self.siphoning_reserve) - self.accounting_equity(price)
 
     def check_accounting(self, price: Decimal, bar: int, context: str = "") -> Decimal:
+        for bucket, attr, liability in (
+            ("CASH", "val_cash", "cash_normalization_liability"),
+            ("VIRTUAL", "virt_debt", "virtual_normalization_liability"),
+        ):
+            raw = getattr(self, attr)
+            if raw < 0:
+                prior = getattr(self, liability)
+                setattr(self, attr, Decimal(0))
+                setattr(self, liability, prior - raw)
+                if not prior:
+                    logger.critical("Backtest emergency bucket normalization: bar=%s %s=%s", bar, bucket, raw)
+                self.log_event(bar, "bucket_normalization", float(self.get_tpv(price)),
+                               context, bucket=bucket, raw=str(raw), liability=str(prior - raw))
         expected = self.accounting_equity(price)
         actual = self.get_tpv(price) + self.siphoning_reserve
         residual = actual - expected
@@ -353,7 +370,7 @@ class BacktestState:
         if leg == "BASE_LONG":
             realized_pnl = close_qty * (exec_p - entry_price)
             released_margin = close_qty * entry_price / lev
-            self.val_cash += released_margin + realized_pnl - comm
+
             self.pos_long -= close_qty
             if self.pos_long <= 0:
                 self.pos_long = Decimal('0')
@@ -362,12 +379,26 @@ class BacktestState:
         else:
             realized_pnl = close_qty * (entry_price - exec_p)
             released_margin = close_qty * entry_price / lev
-            self.val_cash += released_margin + realized_pnl - comm
+
             self.pos_short -= close_qty
             if self.pos_short <= 0:
                 self.pos_short = Decimal('0')
                 self.short_entry_price = Decimal('0')
             remaining = self.pos_short
+
+        net_cash = self.val_cash + released_margin + realized_pnl - comm
+        if net_cash < 0:
+            from core.funding import reserve_funding
+            settlement = reserve_funding(net_cash, self.account_free_margin)
+            covered = -Decimal(settlement["settled"])
+            self.account_free_margin = Decimal(settlement["reserve_after"])
+            self.emergency_margin_used += covered
+            self.emergency_loss_uncovered += Decimal(settlement["shortfall"])
+            self.val_cash = Decimal('0')
+            self.log_event(bar, "emergency_loss_settlement", float(self.get_tpv(mid_price)),
+                           trigger, leg=leg, covered=str(covered), uncovered=settlement["shortfall"])
+        else:
+            self.val_cash = net_cash
 
         self.log_fill(bar, side, leg, close_qty, exec_p, comm, realized_pnl,
                       float(self.get_tpv_fast(float(mid_price))),
@@ -965,9 +996,10 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
 
             if i == state.cooldown_until_bar and state.cooldown_until_bar > 0:
                 active_restart_capital = state.dormant_capital - state.siphoning_reserve
-                if active_restart_capital < Decimal('5.0'):
-                    logger.critical(f"Bar {i}: Capital too low to restart ({active_restart_capital:.2f}). Backtest effectively dead.")
-                    state.log_event(i, "cooldown_dead", float(state.dormant_capital), "capital below 5 USDT")
+                if active_restart_capital < Decimal('5.0') or state.emergency_loss_uncovered:
+                    reason = "uncovered emergency loss" if state.emergency_loss_uncovered else "capital below 5 USDT"
+                    logger.critical("Bar %s: Cannot restart: %s", i, reason)
+                    state.log_event(i, "cooldown_dead", float(state.dormant_capital), reason)
                     state.cooldown_until_bar = len(df) + 1  # Dead forever
                     state.history.append(float(state.dormant_capital))
                     continue
@@ -997,9 +1029,11 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                 state.virt_qty = Decimal('0')
                 state.virt_debt = virt_cost
                 state.val_cash = state.initial_capital - virt_cost
+                state.cash_normalization_liability = Decimal(0)
+                state.virtual_normalization_liability = Decimal(0)
                 state.ledger_base = (
                     state.initial_capital - state.realized_total + state.commission_paid
-                    + state.liquidation_loss_total + state.siphoning_reserve
+                    + state.liquidation_loss_total + state.siphoning_reserve - state.emergency_margin_used
                 )
                 state.cooldown_until_bar = 0
                 if state.share_trail is not None:
@@ -1017,28 +1051,8 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                 state.trailing_stop_triggered = True
                 state.stops_counter += 1
                 # Закрыть все позиции по текущей цене
-                if state.pos_long > 0:
-                    qty_close = state.pos_long
-                    exec_p, comm = sim.simulate_market_execution("SELL", qty_close, mid_price)
-                    realized_pnl = qty_close * (exec_p - state.long_entry_price)
-                    m_l = (qty_close * state.long_entry_price) / l_lev
-                    state.val_cash += m_l + realized_pnl - comm
-                    state.pos_long = Decimal('0')
-                    state.long_entry_price = Decimal('0')
-                    state.log_fill(i, "SELL", "BASE_LONG", qty_close, exec_p, comm, realized_pnl,
-                                   float(state.get_tpv_fast(float(mid_price))), mid_price=mid_price,
-                                   leverage=l_lev, trigger="max_dd_stop", cycle_id=state.cycles)
-                if state.pos_short > 0:
-                    qty_close = state.pos_short
-                    exec_p, comm = sim.simulate_market_execution("BUY", qty_close, mid_price)
-                    realized_pnl = qty_close * (state.short_entry_price - exec_p)
-                    m_s = (qty_close * state.short_entry_price) / s_lev
-                    state.val_cash += m_s + realized_pnl - comm
-                    state.pos_short = Decimal('0')
-                    state.short_entry_price = Decimal('0')
-                    state.log_fill(i, "BUY", "BASE_SHORT", qty_close, exec_p, comm, realized_pnl,
-                                   float(state.get_tpv_fast(float(mid_price))), mid_price=mid_price,
-                                   leverage=s_lev, trigger="max_dd_stop", cycle_id=state.cycles)
+                for leg, qty in (("BASE_LONG", state.pos_long), ("BASE_SHORT", state.pos_short)):
+                    state.close_position_for_funding_shortfall(leg, qty, mid_price, sim, i, trigger="max_dd_stop")
                 state.check_accounting(mid_price, i, "max_dd_stop")
                 if state.share_trail is not None:
                     share_trail.reset_all(state.share_trail)
@@ -1058,7 +1072,8 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
             # --- 2. Portfolio Calculation ---
             wallet_balance = state.val_cash + state.margin_long() + state.margin_short()
             # VIRTUAL is already excluded from val_cash, so real_equity is the net futures wallet.
-            simulated_real_equity = wallet_balance
+            simulated_real_equity = (wallet_balance - state.cash_normalization_liability
+                                     - state.virtual_normalization_liability - state.emergency_loss_uncovered)
 
             if htf_pp_cfg > 0:
                 if htf_mode == "from_virtual":
@@ -1325,7 +1340,8 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                     state.check_accounting(mid_price, i, f"reduce_{key}")
 
                 expansions.sort(key=lambda x: x["key"] == "VIRTUAL")
-                remaining_funds = state.val_cash
+                remaining_funds = (state.val_cash - state.cash_normalization_liability
+                                   - state.virtual_normalization_liability - state.emergency_loss_uncovered)
                 building = is_initial_formation or was_initial_pending
                 if profit_budget.ledger(state.profit_book)["blocked"]:
                     remaining_funds = Decimal('0')
@@ -1525,29 +1541,8 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                     logger.warning(f"Bar {i}: Predictive CROSS Liquidation Guard triggered! Distance={float(cross_liq_dist_pct):.1f}%. Экстренное закрытие фьючерсных позиций.")
                     
                     # Закрытие Long
-                    if state.pos_long > 0:
-                        qty_close = state.pos_long
-                        exec_p, comm = sim.simulate_market_execution("SELL", qty_close, mid_price)
-                        realized_pnl = qty_close * (exec_p - state.long_entry_price)
-                        state.val_cash += m_long + realized_pnl - comm
-                        state.pos_long = Decimal('0')
-                        state.long_entry_price = Decimal('0')
-                        state.log_fill(i, "SELL", "BASE_LONG", qty_close, exec_p, comm, realized_pnl,
-                                       float(state.get_tpv_fast(float(mid_price))), mid_price=mid_price,
-                                       leverage=l_lev, trigger="liquidation", cycle_id=state.cycles)
-
-                    # Закрытие Short
-                    if state.pos_short > 0:
-                        qty_close = state.pos_short
-                        exec_p, comm = sim.simulate_market_execution("BUY", qty_close, mid_price)
-                        realized_pnl = qty_close * (state.short_entry_price - exec_p)
-                        state.val_cash += m_short + realized_pnl - comm
-                        state.pos_short = Decimal('0')
-                        state.short_entry_price = Decimal('0')
-                        state.log_fill(i, "BUY", "BASE_SHORT", qty_close, exec_p, comm, realized_pnl,
-                                       float(state.get_tpv_fast(float(mid_price))), mid_price=mid_price,
-                                       leverage=s_lev, trigger="liquidation", cycle_id=state.cycles)
-
+                    for leg, qty in (("BASE_LONG", state.pos_long), ("BASE_SHORT", state.pos_short)):
+                        state.close_position_for_funding_shortfall(leg, qty, mid_price, sim, i, trigger="liquidation")
                     state.liquidations_counter += 1
                     state.check_accounting(mid_price, i, "predictive_liquidation")
                     if state.share_trail is not None:
@@ -1843,6 +1838,10 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
             "commission_paid": float(state.commission_paid),
             "funding_model": state.funding_model,
             "funding_paid": float(state.funding_paid),
+            "normalization_liabilities": {"cash": str(state.cash_normalization_liability),
+                                            "virtual": str(state.virtual_normalization_liability)},
+            "emergency_margin_used": float(state.emergency_margin_used),
+            "emergency_loss_uncovered": float(state.emergency_loss_uncovered),
             "funding_from_virtual": float(state.funding_from_virtual),
             "funding_from_reserve": float(state.funding_from_reserve),
             "funding_accounting_offset": float(state.funding_accounting_offset),
