@@ -77,3 +77,25 @@ def test_close_pair_recovers_after_wallet_write_crash(tmp_path, monkeypatch):
     assert recovered["paper_close_complete"]
     assert recovered_wallet["balance"] == 1014.874
     assert len(recovered_wallet["share_fill_receipts"]) == 2
+
+@pytest.mark.parametrize("reserve,covered,uncovered", [(0, 0, 20), (20, 20, 0), (7, 7, 13)])
+def test_emergency_loss_debits_free_margin_once(tmp_path, reserve, covered, uncovered):
+    import json
+    from core.paper_close import settle_terminal_loss, terminal_equity
+    from core.storage import safe_save_json_sync
+
+    path = str(tmp_path / "config.json")
+    opening = {"portfolios": [{"paper_account_free_margin": reserve}]}
+    safe_save_json_sync(path, opening)
+    state = {"virt_debt": 50, "base_ticker": "X"}
+    wallet = {"balance": 30}
+    settle_terminal_loss(wallet, state, path, "event")
+    replay = {"balance": 30}
+    settle_terminal_loss(replay, state, path, "event")
+    assert wallet == replay
+    assert wallet["balance"] == state["virt_debt"] == 50
+    assert wallet["emergency_loss"] == {"covered": str(covered), "uncovered": str(uncovered), "event": "event"}
+    assert terminal_equity(wallet, state) == 50 - uncovered
+    assert bool(state.get("startup_blocked")) == bool(uncovered)
+    safe_save_json_sync(path, opening)
+    assert json.loads((tmp_path / "config.json").read_text())["portfolios"][0]["paper_account_free_margin"] == reserve - covered

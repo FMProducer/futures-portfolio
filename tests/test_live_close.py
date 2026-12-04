@@ -148,7 +148,7 @@ async def test_real_liquidation_guard_requires_durable_context(tmp_path):
             await _handle_liquidation_guard('TESTUSDT_LONG', 1, 110, 15, 8, False,
                 {}, wallet, connector, 'TESTUSDT', args[5], notifier, Mock(),
                 state=state, strategy_path=args[6], wallet_path=args[7], targets=args[4])
-        close.assert_awaited_once_with(connector, state, wallet, 'TESTUSDT', args[4], args[5], args[6], args[7], 'LIQUIDATION')
+        close.assert_awaited_once_with(connector, state, wallet, 'TESTUSDT', args[4], args[5], args[6], args[7], 'LIQUIDATION', None)
 
 
 @pytest.mark.asyncio
@@ -168,3 +168,50 @@ async def test_exact_full_close_quantity_survives_notional_float_rounding():
     action['diff_usdt'] = abs(action['diff_usdt'])
     with pytest.raises(ValueError, match='positive reduction'):
         await executor._execute_single_action(action, .0270353, False, {}, {'TESTUSDT': .001})
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verified,expected", [(True, "15.1"), (False, "0")])
+async def test_real_emergency_loss_settlement_follows_confirmed_multileg_close(tmp_path, verified, expected):
+    from decimal import Decimal
+    args, state, wallet = setup(tmp_path)
+    connector = args[0]
+    state.update(virt_debt=50, live_funding={"symbol": "TESTUSDT", "snapshot_ms": 1, "allocation": {"id": "test"}})
+    wallet.update(balance=100, long_entry_price=100, short_entry_price=10)
+    wallet["positions"]["TESTUSDT_SHORT"] = 1
+    connector.get_positions = AsyncMock(side_effect=[
+        {"TESTUSDT_LONG": {"qty": 1}, "TESTUSDT_SHORT": {"qty": 1}}, {}])
+    connector.get_usdt_account = AsyncMock(side_effect=[
+        {"wallet": "250", "available": "200"},
+        {"wallet": "184.9" if verified else "185", "available": "184.9"}])
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"portfolios": [{"cash_reserve_usdt": 100}]}))
+    fills = [confirmed(price=75, trade_pnl=-25, commission=.05),
+             confirmed(type="SHORT", symbol="TESTUSDT_SHORT", side="BUY", price=50,
+                       trade_pnl=-40, commission=.05, execution_id="binance:TESTUSDT:2")]
+    with patch("core.real_allocation.account_key", return_value="key"), \
+         patch("core.real_allocation.reconcile"), \
+         patch("core.live_close.PortfolioExecutor._execute_single_action", AsyncMock(side_effect=fills)) as execute:
+        await close_live_wallet(*args, config_path=str(config))
+    assert execute.await_count == 2
+    assert wallet["balance"] == state["virt_debt"] == 50
+    assert Decimal(wallet["emergency_loss"]["covered"]) == Decimal(expected)
+    assert bool(state["startup_blocked"]) == (not verified)
+    assert state["last_tpv"] == (50 if verified else 34.9)
+
+@pytest.mark.asyncio
+async def test_partial_emergency_close_preserves_negative_net_as_liability(tmp_path):
+    from decimal import Decimal
+    from core.paper_close import settled_wallet_balance
+    args, state, wallet = setup(tmp_path)
+    state["virt_debt"] = 50
+    wallet["balance"] = 85
+    execute = AsyncMock(return_value=confirmed(qty=.5, price=10, trade_pnl=-45, commission=.1))
+    with patch("core.live_close.PortfolioExecutor._execute_single_action", execute):
+        with pytest.raises(ValueError, match="Partial"):
+            await close_live_wallet(*args)
+        with pytest.raises(ValueError, match="Pending"):
+            await close_live_wallet(*args)
+    assert execute.await_count == 1
+    assert settled_wallet_balance(wallet) == Decimal("39.9")
+    assert Decimal(wallet["unsettled_cash_loss"]) == Decimal(50) + Decimal(50) / 3 - Decimal("39.9")
+    assert json.loads((tmp_path / "wallet.json").read_text()) == wallet

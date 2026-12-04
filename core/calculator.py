@@ -2,7 +2,7 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple
 from decimal import Decimal, ROUND_HALF_EVEN, getcontext
 
-from core.capital import validate_virtual_balance
+from core.capital import finite_virtual_balance
 from core.share_trail import FUTURES_LEGS, step as trail_step
 
 logger = logging.getLogger(__name__)
@@ -58,7 +58,9 @@ class PortfolioCalculator:
             raise ValueError("Profit budget must be finite")
         self.initial_build = initial_build
         self.virt_qty = Decimal(str(virt_qty))
-        self.virt_debt = validate_virtual_balance(virt_debt)
+        self.raw_virtual = finite_virtual_balance(virt_debt)
+        self.virt_debt = max(Decimal(0), self.raw_virtual)
+        self.real_equity += self.raw_virtual - self.virt_debt
         self.targets = targets or {}
         self.last_rebalance_price = Decimal(str(last_rebalance_price)) if last_rebalance_price > 0 else self.price
         self.min_notional = Decimal(str(min_notional))
@@ -140,13 +142,14 @@ class PortfolioCalculator:
         # 5. Cash is the remaining liquidity (Free Wallet Balance)
         margin_long = l_qty * self.long_entry_price / l_lev
         margin_short = s_qty * self.short_entry_price / s_lev
-        self.val_cash = (self.real_equity + self.virt_debt) - (margin_long + margin_short) - self.virt_debt
+        self.raw_cash = (self.real_equity + self.virt_debt) - (margin_long + margin_short) - self.virt_debt
+        self.val_cash = max(Decimal(0), self.raw_cash)
 
         # 6. Shares calculation (Capital weights against true TPV)
         self.share_long_raw = (self.val_long / self.tpv)
         self.share_short_raw = (self.val_short / self.tpv)
-        self.share_virt_raw = (self.val_virt / self.tpv)
-        self.share_cash_raw = (self.val_cash / self.tpv)
+        self.share_virt_raw = self.val_virt / self.tpv if self.val_virt else Decimal(0)
+        self.share_cash_raw = self.val_cash / self.tpv if self.val_cash else Decimal(0)
 
         # Convert to percentages for display and rebalancing logic
         self.share_long_pct = (self.share_long_raw * 100).quantize(Decimal('0.01'), rounding=ROUND_HALF_EVEN)
@@ -156,7 +159,7 @@ class PortfolioCalculator:
 
         # Final correction to ensure exactly 100.00%
         total_pct = self.share_long_pct + self.share_short_pct + self.share_virt_pct + self.share_cash_pct
-        if total_pct != Decimal('100.00'):
+        if self.raw_cash >= 0 and total_pct != Decimal('100.00'):
             diff = Decimal('100.00') - total_pct
             # Apply rounding to the largest weight; retain the existing zero-equity cash convention.
             legs = ("share_long_pct", "share_short_pct", "share_virt_pct", "share_cash_pct")
@@ -200,6 +203,8 @@ class PortfolioCalculator:
             "val_short": float(self.val_short),
             "val_virt": float(self.val_virt),
             "val_cash": float(self.val_cash),
+            "signed_cash": float(self.raw_cash),
+            "signed_virtual": float(self.raw_virtual),
             "tpv": dev_res["tpv"],
             "total_tpv": dev_res["total_tpv"],
             "siphoning_reserve": float(self.siphoning_reserve),

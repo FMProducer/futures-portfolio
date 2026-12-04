@@ -614,6 +614,9 @@ class PortfolioExecutor:
             return {"status": "SKIPPED", "message": "Invalid CASH order direction"}
         if side == "SELL" and not reduce_only:
             return {"status": "SKIPPED", "message": "SHORT increase needs an upper execution-price bound"}
+        if (not callable(getattr(type(self.connector), "ioc_commission_bound", None))
+                or not callable(getattr(type(self.connector), "place_fee_bounded_ioc_order", None))):
+            return {"status": "SKIPPED", "message": "Adapter cannot enforce an IOC commission bound"}
         try:
             exchange_info = await self.connector.get_exchange_info()
             instrument = next(row for row in exchange_info["symbols"] if row["symbol"] == symbol)
@@ -623,15 +626,9 @@ class PortfolioExecutor:
             filters = {row["filterType"]: row for row in instrument["filters"]}
             tick = Decimal(filters["PRICE_FILTER"]["tickSize"])
             step = Decimal(filters["LOT_SIZE"]["stepSize"])
-            rates = await self.connector.get_commission_rates(symbol)
-            if rates["symbol"] != symbol:
-                raise ValueError("Commission symbol mismatch")
-            fees = [Decimal(rates[key]) for key in ("makerCommissionRate", "takerCommissionRate")]
-            if "rpiCommissionRate" in rates:
-                fees.append(Decimal(rates["rpiCommissionRate"]))
-            if not all(rate.is_finite() and 0 <= rate < 1 for rate in fees):
-                raise ValueError("Invalid commission rate")
-            fee = max(fees)
+            fee = Decimal(str(await self.connector.ioc_commission_bound(symbol)))
+            if not fee.is_finite() or not 0 <= fee < 1:
+                raise ValueError("Invalid enforced commission bound")
             book = await self.connector.get_order_book(symbol, limit=5)
             quote = Decimal(book["asks" if side == "BUY" else "bids"][0][0])
             lev = Decimal(str(config.get("targets", {}).get(f"BASE_{leg}", {}).get(
@@ -658,8 +655,8 @@ class PortfolioExecutor:
         except (KeyError, IndexError, TypeError, ValueError, InvalidOperation, StopIteration) as error:
             return {"status": "SKIPPED", "message": f"Unverified IOC bounds: {error}"}
 
-        order = await self.connector.place_ioc_order(
-            symbol, side, qty, price, leg, action.get("client_order_id") or "reb-" + uuid4().hex)
+        order = await self.connector.place_fee_bounded_ioc_order(
+            symbol, side, qty, price, leg, action.get("client_order_id") or "reb-" + uuid4().hex, fee)
         executed = Decimal(order["executedQty"])
         terminal = order.get("status") in {"FILLED", "EXPIRED", "EXPIRED_IN_MATCH", "CANCELED"}
         if executed == 0 and terminal:
@@ -778,32 +775,47 @@ class PortfolioExecutor:
                     budget -= transfer
                 continue
             qty = Decimal(str(result.get("qty", 0)))
-            cash_delta = Decimal(str(result.get("trade_pnl", 0))) - Decimal(str(result.get("commission", 0)))
-            if result.get("reduce_only"):
-                entry = Decimal(str(batch_state.get(f"{leg.lower()}_entry_price", 0)))
-                cash_delta += qty * entry / lev
-                if paper_mode and cash_delta < 0 and budget + cash_delta < 0:
-                    results_map[id(action)] = {"status": "SKIPPED", "message": "Reduction would exhaust CASH"}
-                    continue
-            else:
-                fill_price = Decimal(str(result.get("price", price)))
-                cash_delta -= qty * fill_price / lev
-                if paper_mode and budget + cash_delta < 0:
-                    results_map[id(action)] = {"status": "SKIPPED", "message": "Addition would exhaust CASH"}
-                    continue
+            pnl = Decimal(str(result.get("trade_pnl", 0)))
+            fee = Decimal(str(result.get("commission", 0)))
+            reducing = result.get("reduce_only")
+            leg = result.get("type", leg)
+            pos_key = result.get("symbol", f"{symbol}_{leg}")
+            entry_key = f"{leg.lower()}_entry_price"
+            entry = Decimal(str(batch_state.get(entry_key, 0)))
+            fill_price = Decimal(str(result.get("price", price)))
+            cash_delta = pnl - fee + qty * (entry if reducing else -fill_price) / lev
+            if paper_state is not None and qty > 0:
+                old_qty = Decimal(str(batch_state["positions"].get(pos_key, 0)))
+                new_qty = old_qty - qty if reducing else old_qty + qty
+                if not new_qty.is_finite() or new_qty < 0:
+                    raise ValueError(f"Invalid {'PAPER' if paper_mode else 'REAL'} fill quantity")
+                if paper_mode:
+                    wallet_balance = Decimal(str(batch_state.get("balance", 0)))
+                    next_balance = float(wallet_balance + pnl - fee)
+                    next_qty = float(new_qty)
+                    old_entry = entry if entry > 0 else Decimal(str(price))
+                    next_entry = old_entry if reducing else (old_qty * old_entry + qty * fill_price) / new_qty
+                    next_entry = float(next_entry) if next_qty else 0.0
+                    # Match the persisted wallet, including float round-trips at the zero boundary.
+                    cash_delta = (Decimal(str(next_balance)) - wallet_balance
+                                  + old_qty * old_entry / lev
+                                  - Decimal(str(next_qty)) * Decimal(str(next_entry)) / lev)
+            if paper_mode and cash_budget is not None and cash_delta < 0 and budget + cash_delta < 0:
+                message = "Reduction would exhaust CASH" if reducing else "Addition would exhaust CASH"
+                results_map[id(action)] = {"status": "SKIPPED", "message": message}
+                continue
             if not profit_budget.record_fill(batch_state, result, lev, initial_build, require_confirmed=not paper_mode):
                 continue
             if paper_state is not None and qty > 0:
-                leg = result.get("type", leg)
-                pos_key = result.get("symbol", f"{symbol}_{leg}")
-                old_qty = Decimal(str(batch_state["positions"].get(pos_key, 0)))
-                new_qty = old_qty - qty if result.get("reduce_only") else old_qty + qty
-                if not new_qty.is_finite() or new_qty < 0:
-                    raise ValueError(f"Invalid {'PAPER' if paper_mode else 'REAL'} fill quantity")
-                batch_state["positions"][pos_key] = str(new_qty)
+                if paper_mode:
+                    batch_state["positions"][pos_key] = next_qty
+                    batch_state[entry_key] = next_entry
+                    batch_state["balance"] = next_balance
+                else:
+                    batch_state["positions"][pos_key] = str(new_qty)
             if not profit_budget.ledger(batch_state)["blocked"]:
                 budget += cash_delta
-            if cash_delta < 0 and budget < 0:
+            if cash_budget is not None and cash_delta < 0 and budget < 0:
                 batch_halt = "Confirmed fill exhausted CASH"
                 logger.error("Execution exhausted CASH; blocking remaining actions")
 

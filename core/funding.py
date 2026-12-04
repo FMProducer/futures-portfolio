@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
-from core.capital import validate_virtual_balance
+from core.capital import validate_virtual_balance, finite_virtual_balance
 
 if TYPE_CHECKING:
     pass
@@ -543,7 +543,7 @@ def recover_funding_boundary(strategy_path: str, wallet_path: str
         return RECOVERY_FAILED, None, None
 
     try:
-        validate_virtual_balance(recovered_state.get("virt_debt", 0))
+        finite_virtual_balance(recovered_state.get("virt_debt", 0))
     except (ValueError, AttributeError) as error:
         logger.critical("Funding intent has invalid strategy accounting at %s: %s", intent_path, error)
         return RECOVERY_FAILED, None, None
@@ -682,7 +682,7 @@ def live_snapshot_pair_error(strategy_path: str, wallet_path: str, ticker: str) 
             f"snapshot ticker mismatch (strategy={strategy.get('base_ticker')}, "
             f"wallet={wallet.get('base_ticker')}, expected={ticker})")
     try:
-        validate_virtual_balance(strategy.get("virt_debt", 0))
+        finite_virtual_balance(strategy.get("virt_debt", 0))
     except ValueError as error:
         problems.append(str(error))
     source = strategy.get("live_funding")

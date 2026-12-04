@@ -911,3 +911,30 @@ def test_negative_virtual_refuses_reclassification_or_funding(method):
     with pytest.raises(ValueError, match="VIRTUAL"):
         getattr(state, method)(Decimal("8"))
     assert state.virt_debt == -1 and state.val_cash == 10 and state.siphoning_reserve == 0
+
+def test_emergency_legs_share_external_free_margin_and_account_for_uncovered_loss():
+    d = Decimal
+    state = BacktestState(base_ticker="BTCUSDT", initial_capital=d(150), val_cash=d(0),
+                          virt_debt=d(50), pos_long=d(1), pos_short=d(1),
+                          long_entry_price=d(160), short_entry_price=d(40),
+                          l_lev=d(2), s_lev=d(2), account_free_margin=d(15))
+    sim = MarketOrderSlippageSimulator(commission_pct=0, slippage_pct=0)
+    state.close_position_for_funding_shortfall("BASE_SHORT", d(1), d(100), sim, 0)
+    assert (state.val_cash, state.account_free_margin, state.emergency_loss_uncovered) == (0, 0, 25)
+    state.close_position_for_funding_shortfall("BASE_LONG", d(1), d(100), sim, 0)
+    assert state.val_cash == 20 and state.virt_debt == 50
+    assert state.emergency_margin_used == 15
+    assert state.accounting_residual(d(100)) == 0
+    assert state.close_position_for_funding_shortfall("BASE_SHORT", d(1), d(100), sim, 0)["status"] == "skipped"
+    assert state.emergency_margin_used == 15
+
+def test_abnormal_buckets_are_zero_with_signed_economic_reconciliation():
+    d = Decimal
+    state = BacktestState(base_ticker="BTCUSDT", initial_capital=d(10), ledger_base=d(-5),
+                          val_cash=d(-3), virt_debt=d(-2))
+    assert state.check_accounting(d(100), 0) == 0
+    assert (state.val_cash, state.virt_debt) == (0, 0)
+    assert state.get_tpv(d(100)) == -5
+    assert (state.cash_normalization_liability, state.virtual_normalization_liability) == (3, 2)
+    assert state.check_accounting(d(100), 1) == 0
+    assert len([event for event in state.events if event["kind"] == "bucket_normalization"]) == 2

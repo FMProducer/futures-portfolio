@@ -155,3 +155,19 @@ async def test_over_release_result_cannot_create_buying_cash():
     assert bad["status"] == "ERROR"
     assert addition["status"] == "SKIPPED"
     execute.assert_awaited_once()
+
+@pytest.mark.asyncio
+async def test_exact_paper_budget_accounts_for_persisted_wallet_rounding():
+    mark = D("0.02061855670103092783505154639")
+    price = .020628865979381444
+    commission = .000008251546391752577
+    budget = D(str(price)) + D(str(commission))
+    executor = setup_executor()
+    request = dict(action(amount=float(mark)), leverage=1)
+    fill = {"status": "SUCCESS", "type": "LONG", "symbol": "ZECUSDT_LONG", "side": "BUY",
+            "qty": 1, "price": price, "commission": commission, "trade_pnl": 0,
+            "execution_id": "paper:rounding", "reduce_only": False}
+    with patch.object(executor, "_execute_single_action", AsyncMock(return_value=fill)):
+        result, = await executor.execute_actions([request], mark, True,
+            paper_state={"balance": 1000, "positions": {}}, cash_budget=budget)
+    assert result == {"status": "SKIPPED", "message": "Addition would exhaust CASH"}

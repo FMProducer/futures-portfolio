@@ -188,6 +188,7 @@ async def _run_rebalance(config, state, paper_state, connector=None,
                 'val_long', 'val_short', 'val_virt', 'val_cash'):
         result.setdefault(key, 0.)
     calc_mock.val_cash = Decimal(str(calc_val_cash)) if calc_val_cash is not None else Decimal('0')
+    calc_mock.raw_cash = calc_mock.val_cash
 
     from core.funding import live_snapshot_pair_error
     from core import funding

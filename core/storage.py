@@ -66,6 +66,24 @@ def merge_funding_receipts(data, latest):
         merged["portfolios"][0][key] = json_decimal(Decimal(str(merged["portfolios"][0].get(key, 0))) + value)
         credits[identity] = amount
         merged["siphoning_credits"] = credits
+    emergency = merged.setdefault("emergency_margin_receipts", {}) if latest.get("emergency_margin_receipts") else {}
+    for identity, receipt in latest.get("emergency_margin_receipts", {}).items():
+        if identity in emergency:
+            if emergency[identity] != receipt:
+                raise ValueError("Emergency margin receipt changed")
+            continue
+        mode = identity.split(":", 1)[0]
+        settled = Decimal(receipt["settled"])
+        if mode not in ("real", "paper") or not settled.is_finite() or settled > 0:
+            raise ValueError("Invalid emergency margin receipt")
+        key = "cash_reserve_usdt" if mode == "real" else "paper_account_free_margin"
+        from core.funding import json_decimal
+        portfolio = merged["portfolios"][0]
+        balance = Decimal(str(portfolio.get(key, 0))) + settled
+        if not balance.is_finite() or balance < 0:
+            raise ValueError("Stale config cannot reconcile emergency margin")
+        portfolio[key] = json_decimal(balance)
+        emergency[identity] = receipt
     if "funding_reserve_totals" in latest:
         old_totals = merged.get("funding_reserve_totals", {})
         if "funding_reserve_receipts" in merged:
@@ -122,7 +140,7 @@ def safe_save_json_sync(path: str, data: Dict[str, Any]) -> None:
             if os.path.exists(path):
                 with open(path, encoding="utf-8") as handle:
                     latest = json.load(handle)
-                if latest.get("funding_reserve_receipts") or "funding_reserve_totals" in latest or latest.get("siphoning_credits"):
+                if latest.get("funding_reserve_receipts") or "funding_reserve_totals" in latest or latest.get("siphoning_credits") or latest.get("emergency_margin_receipts"):
                     data = merge_funding_receipts(data, latest)
             _atomic_save_json(path, data)
     else:
