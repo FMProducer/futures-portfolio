@@ -42,7 +42,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": "250383.922362582710675",
+      "paper_account_free_margin": "250000",
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -94,33 +94,19 @@
   "toxic_blacklist_paper": {},
   "toxic_blacklist_real": {},
   "tickers": [
-    "AGTUSDT",
-    "BREVUSDT",
-    "BULLAUSDT",
-    "HUMAUSDT",
-    "IDOLUSDT",
-    "IRYSUSDT",
-    "PROMUSDT",
+    "BLESSUSDT",
+    "BTWUSDT",
+    "CKBUSDT",
+    "FIGHTUSDT",
+    "STABLEUSDT",
+    "STRKUSDT",
+    "TRUMPUSDT",
     "ZECUSDT"
   ],
-  "base_ticker": "AGTUSDT",
-  "probation_paper": {
-    "AKEUSDT": 1796430519.7082474
-  },
+  "base_ticker": "BLESSUSDT",
+  "probation_paper": {},
   "probation_real": {},
   "paper_backtest_gate": true,
-  "siphoning_credits": {
-    "paper:AKEUSDT:1795859134.7278326:5": "51.374451571460675",
-    "paper:IDOLUSDT:1795887678.4099:6": "35.21571815960288",
-    "paper:HUMAUSDT:1795200562.1972573:7": "33.17892095304596",
-    "paper:IDOLUSDT:1796018209.787499:3": "40.000242812929415",
-    "paper:AKEUSDT:1795990288.8082623:3": "34.462698839799195",
-    "paper:ACEUSDT:1795861520.345194:7": "33.23858484237609",
-    "paper:ARIAUSDT:1796298654.150045:2": "32.57922623325",
-    "paper:IDOLUSDT:1796118290.378074:4": "34.7014992177111",
-    "paper:BTWUSDT:1796168896.8405035:7": "38.50240355468005",
-    "paper:BLESSUSDT:1796377007.2504072:2": "38.45128305577536",
-    "paper:AKEUSDT:1796325991.3026485:2": "44.79655957532995"
-  },
+  "siphoning_credits": {},
   "funding_reserve_receipts": {}
 }
