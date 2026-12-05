@@ -42,7 +42,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": "250067.022044608040255",
+      "paper_account_free_margin": "250166.504240310305690",
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -94,24 +94,24 @@
   "toxic_blacklist_paper": {},
   "toxic_blacklist_real": {},
   "tickers": [
-    "ACTUSDT",
+    "AKEUSDT",
     "BLESSUSDT",
     "BTWUSDT",
+    "BULLAUSDT",
     "CKBUSDT",
     "STABLEUSDT",
     "STRKUSDT",
-    "UAIUSDT",
     "ZECUSDT"
   ],
   "base_ticker": "BLESSUSDT",
-  "probation_paper": {
-    "FIGHTUSDT": 1796473277.4262078
-  },
+  "probation_paper": {},
   "probation_real": {},
   "paper_backtest_gate": true,
   "siphoning_credits": {
     "paper:STABLEUSDT:1796428139.5402503:2": "33.753484382866",
-    "paper:FIGHTUSDT:1796428144.7806368:2": "33.268560225174255"
+    "paper:FIGHTUSDT:1796428144.7806368:2": "33.268560225174255",
+    "paper:ACTUSDT:1796428137.3963497:2": "56.65392151036147",
+    "paper:UAIUSDT:1796478056.0430918:2": "42.828274191903965"
   },
   "funding_reserve_receipts": {}
 }
