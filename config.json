@@ -66,7 +66,7 @@
         }
       },
       "trend_add_block": {
-        "pct": 0.0260,
+        "pct": 0.026,
         "window_bars": 55.1
       },
       "safety_guards": {
@@ -94,25 +94,16 @@
   "toxic_blacklist_paper": {},
   "toxic_blacklist_real": {},
   "tickers": [
-    "1000LUNCUSDT",
     "AGTUSDT",
-    "AINUSDT",
     "AKEUSDT",
-    "ARIAUSDT",
-    "BLESSUSDT",
-    "BREVUSDT",
-    "BTWUSDT",
-    "BULLAUSDT",
-    "IDOLUSDT",
-    "INJUSDT",
-    "IRYSUSDT",
-    "JCTUSDT",
-    "NEARUSDT",
-    "PROMUSDT",
-    "SOPHUSDT",
-    "ZECUSDT"
+    "BIGTIMEUSDT",
+    "COMPUSDT",
+    "EULUSDT",
+    "FIGHTUSDT",
+    "RIVERUSDT",
+    "UAIUSDT"
   ],
-  "base_ticker": "1000LUNCUSDT",
+  "base_ticker": "AGTUSDT",
   "probation_paper": {},
   "probation_real": {},
   "paper_backtest_gate": true,
