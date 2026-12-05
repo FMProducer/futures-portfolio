@@ -26,10 +26,10 @@
   "replacement_efficiency_threshold_pct": 50.0,
   "max_drawdown_limit": 100.0,
   "max_drawdown_cooldown_days": 365.0,
-  "equity_trailing_stop_pct": 0.3,
-  "equity_trailing_stop_activation_pct": 1000000.55,
-  "equity_trailing_stop_timeout_sec": 34.454466312271094,
-  "toxic_cooldown_days": 0.09014340672051,
+  "equity_trailing_stop_pct": 1.93,
+  "equity_trailing_stop_activation_pct": 156.94,
+  "equity_trailing_stop_timeout_sec": 36.42,
+  "toxic_cooldown_days": 0.0873,
   "use_v2_scoring": true,
   "scoring_drawdown_weight": 2.0,
   "funding_model": "disabled",
@@ -42,7 +42,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": 250166.5042403103,
+      "paper_account_free_margin": 250000.0,
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -50,7 +50,7 @@
       "liquidation_distance_warn_pct": 40.0,
       "liquidation_distance_crit_pct": 25.0,
       "post_factum_liquidation_check": true,
-      "siphoning_threshold_pct": 3.3,
+      "siphoning_threshold_pct": 1.97,
       "targets": {
         "BASE_LONG": {
           "share": 0.25,
@@ -66,22 +66,22 @@
         }
       },
       "trend_add_block": {
-        "pct": 0.02583812246528389,
-        "window_bars": 53.62327119407764
+        "pct": 0.0278,
+        "window_bars": 56.35
       },
       "safety_guards": {
         "max_spread_pct": 0.15,
-        "max_price_velocity_pct": 1.7162537475519108,
-        "velocity_window_sec": 39.74433842359656,
-        "trend_min_move_pct": 0.3292445294617389,
-        "trend_eff_threshold": 0.6093394728040318,
+        "max_price_velocity_pct": 1.56,
+        "velocity_window_sec": 37.74,
+        "trend_min_move_pct": 0.300,
+        "trend_eff_threshold": 0.655,
         "net_move_block_pct": 2.14,
         "net_move_window_sec": 72,
-        "trend_lookback_bars": 26
+        "trend_lookback_bars": 28
       },
       "fuse_enabled": true,
-      "rebalance_threshold_surplus": 0.04,
-      "rebalance_threshold_deficit": 0.04,
+      "rebalance_threshold_surplus": 0.0364,
+      "rebalance_threshold_deficit": 0.0432,
       "ticker_thresholds": {}
     }
   ],
