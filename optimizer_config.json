@@ -187,9 +187,9 @@
     "rebalance_share_trail_distance": {
       "enabled": true,
       "type": "float",
-      "value": 0.05800887342949769,
-      "low": 0.05220798608654792,
-      "high": 0.06380976077244746
+      "value": 0.0,
+      "low": 0.0,
+      "high": 0.08
     },
     "equity_trailing_stop_timeout_sec": {
       "enabled": true,
@@ -248,11 +248,11 @@
       "high": 0.0
     },
     "portfolios.0.siphoning_threshold_pct": {
-      "enabled": false,
+      "enabled": true,
       "type": "float",
-      "value": 1438.3754797439933,
-      "low": 500.025,
-      "high": 1500.0749999999998
+      "value": 3.3,
+      "low": 0.5,
+      "high": 50.0
     }
   }
 }

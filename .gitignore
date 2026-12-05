@@ -122,3 +122,5 @@ data/*USDT_*.feather
 btw_parity_inputs/BTWUSDT_year.feather
 *.jpg
 config_trail_*.json
+optimizer_base_config.json
+optimizer_config.json
