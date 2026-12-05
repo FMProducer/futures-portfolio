@@ -85,7 +85,7 @@
       "ticker_thresholds": {}
     }
   ],
-  "rebalance_share_trail_distance": 0.05800887342949769,
+  "rebalance_share_trail_distance": 0.0,
   "live_swarm": [],
   "use_real_whitelist": false,
   "real_whitelist": [],
@@ -94,13 +94,13 @@
   "toxic_blacklist_paper": {},
   "toxic_blacklist_real": {},
   "tickers": [
-    "AKEUSDT",
     "BLESSUSDT",
     "BTWUSDT",
     "BULLAUSDT",
     "CKBUSDT",
     "STABLEUSDT",
     "STRKUSDT",
+    "UAIUSDT",
     "ZECUSDT"
   ],
   "base_ticker": "BLESSUSDT",
