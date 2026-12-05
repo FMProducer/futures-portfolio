@@ -105,6 +105,10 @@ def reconstruct(root, running_names=()):
                        and isinstance(closing_wallet.get("balance"), (int, float)))
         confirmed_close = bool(state.get("paper_close_complete")) and latest_flat
         terminal = closing_wallet["balance"] if latest_flat and (confirmed_close or (not is_running and (not live or running_names is not None))) else None
+        # When closed via siphoning (SAFE), the siphoning_reserve is stored in state, not wallet balance.
+        # Add it to terminal to get true total equity.
+        if terminal is not None and state.get("stop_reason") == "siphon":
+            terminal += float(state.get("siphoning_reserve", 0))
         status = ("closed_reported" if confirmed_close or terminal is not None else
                   "open" if is_running else "unknown" if live and running_names is None else "interrupted")
         endpoint = terminal if terminal is not None else end
