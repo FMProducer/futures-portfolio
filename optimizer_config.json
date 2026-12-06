@@ -99,25 +99,25 @@
   },
   "parameters": {
     "max_drawdown_limit": {
-      "enabled": true,
+      "enabled": false,
       "type": "int",
-      "value": 50,
-      "low": 40,
-      "high": 60
+      "value": 100,
+      "low": 5,
+      "high": 100
     },
     "equity_trailing_stop_pct": {
-      "enabled": false,
+      "enabled": true,
       "type": "float",
-      "value": 100.0,
-      "low": 100.0,
-      "high": 100.0
+      "value": 2.0,
+      "low": 1.0,
+      "high": 4.0
     },
     "equity_trailing_stop_activation_pct": {
-      "enabled": false,
+      "enabled": true,
       "type": "float",
-      "value": 1000.0,
-      "low": 1000.0,
-      "high": 1000.0
+      "value": 10.0,
+      "low": 5.0,
+      "high": 15.0
     },
     "portfolios.0.rebalance_threshold_surplus": {
       "enabled": true,
@@ -188,8 +188,8 @@
       "enabled": true,
       "type": "float",
       "value": 0.0342,
-      "low": 0.01,
-      "high": 0.05
+      "low": 0.0,
+      "high": 0.08
     },
     "equity_trailing_stop_timeout_sec": {
       "enabled": true,

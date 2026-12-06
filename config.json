@@ -42,7 +42,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": 250000.0,
+      "paper_account_free_margin": "250066.605183442406208",
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -96,7 +96,7 @@
   "tickers": [
     "BIGTIMEUSDT",
     "BLESSUSDT",
-    "BTWUSDT",
+    "ESPORTSUSDT",
     "EULUSDT",
     "FIGHTUSDT",
     "MEMEUSDT",
@@ -104,9 +104,14 @@
     "UAIUSDT"
   ],
   "base_ticker": "BIGTIMEUSDT",
-  "probation_paper": {},
+  "probation_paper": {
+    "BTWUSDT": 1796601535.1437924
+  },
   "probation_real": {},
   "paper_backtest_gate": true,
-  "siphoning_credits": {},
+  "siphoning_credits": {
+    "paper:UAIUSDT:1796517140.8480608:3": "35.879349890886076",
+    "paper:BTWUSDT:1796517138.952972:3": "30.725833551520132"
+  },
   "funding_reserve_receipts": {}
 }
