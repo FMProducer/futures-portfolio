@@ -5,6 +5,7 @@ import asyncio
 import aiohttp
 from aiohttp_socks import ProxyConnector
 import logging
+import re
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -27,12 +28,12 @@ async def send_to_telegram(session, message_data):
         "parse_mode": "HTML"
     }
     
-    # Использование локального SOCKS5 прокси
-    proxy = "socks5://127.0.0.1:10808"
+    # The session connector handles SOCKS5.
+
     
     try:
         # Увеличиваем таймаут до 30 секунд для нестабильной сети
-        async with session.post(url, json=payload, proxy=proxy, timeout=30) as response:
+        async with session.post(url, json=payload, timeout=30) as response:
             if response.status == 200:
                 return True
             
@@ -47,13 +48,13 @@ async def send_to_telegram(session, message_data):
                 await asyncio.sleep(retry_after)
                 return False
             
-            logger.error(f"Telegram API Error: {err_text}")
+            logger.error("Telegram API Error: HTTP %s", response.status)
             return False
     except asyncio.TimeoutError:
         logger.warning("Telegram connection timed out. Will retry.")
         return False
     except Exception as e:
-        logger.error(f"Connection error: {type(e).__name__} - {e}")
+        logger.error("Telegram connection error: %s", type(e).__name__)
         return False
 
 def _is_placeholder(value: str) -> bool:
@@ -69,6 +70,13 @@ def _is_placeholder(value: str) -> bool:
     ]
     return any(indicator in value.lower() for indicator in placeholder_indicators)
 
+def is_rebalance_start(data):
+    text = data.get("text")
+    if not isinstance(text, str):
+        return False
+    return re.match(r"^🔄 <b>Rebalance #\d+ Starting</b>:", text) is not None
+
+
 async def worker():
     logger.info("Telegram Sender Worker started.")
     if not TOKEN or not CHAT_ID or _is_placeholder(TOKEN) or _is_placeholder(CHAT_ID):
@@ -78,7 +86,7 @@ async def worker():
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
 
     # Используем SOCKS5 прокси для обхода блокировки
-    connector = ProxyConnector.from_url("socks5://127.0.0.1:10808", ssl=False)
+    connector = ProxyConnector.from_url(os.environ.get("TG_PROXY", "socks5://127.0.0.1:10808"))
     async with aiohttp.ClientSession(connector=connector, trust_env=False) as session:
         while True:
             files = sorted(list(QUEUE_DIR.glob("msg_*.json")))
@@ -92,6 +100,10 @@ async def worker():
                 with open(file_path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                 
+                if is_rebalance_start(data):
+                    file_path.unlink(missing_ok=True)
+                    continue
+
                 success = await send_to_telegram(session, data)
                 
                 if success:

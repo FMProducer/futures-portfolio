@@ -1,0 +1,47 @@
+{
+  "baseline_config": "current_config_17t.json",
+  "baseline_metrics": {
+    "cash_after_stop_usdt": 44392.01,
+    "return_pct": 161.13,
+    "total_tickers": 17,
+    "profitable_tickers": 13,
+    "losing_tickers": 4,
+    "max_bot_drawdown_pct": 450.48,
+    "max_bot_drawdown_ticker": "IRYSUSDT",
+    "max_account_drawdown_pct": 5.03,
+    "max_account_drawdown_ticker": "AKEUSDT",
+    "total_cycles": 9207,
+    "liquidations": 0,
+    "errors": 0,
+    "weak_tickers": [
+      {"ticker": "BREVUSDT", "profit_pct": -261.76, "max_dd_pct": 238.56},
+      {"ticker": "SOPHUSDT", "profit_pct": -183.33, "max_dd_pct": 158.70},
+      {"ticker": "NEARUSDT", "profit_pct": -110.03, "max_dd_pct": 201.73},
+      {"ticker": "ZECUSDT", "profit_pct": -47.76, "max_dd_pct": 208.37}
+    ]
+  },
+  "code_hash": "git HEAD commit",
+  "data_hashes": {
+    "1000LUNCUSDT_live.feather": "b7938cc9dfe063799da89b9f192d0941fde89c913e0c001e7284d0da00b2dceb",
+    "AGTUSDT_live.feather": "12176d4fa343b09770f6481b01a5f2948cfaa131cb6c14a47a31671f9c36b8b0",
+    "AINUSDT_live.feather": "8a5bd143aee4588794e5e65407552f0a273a1a55881ef3a2d4e5c433d9819e9f",
+    "AKEUSDT_live.feather": "8684db6f5184d50073283699744d1e90a2879286cc7bcac29dbdfd87fee59542",
+    "ARIAUSDT_live.feather": "d077fc71b10666637482be163b25bc9afd7d79c7f1eda08e3ecb3ef4f9f8aeaa",
+    "BLESSUSDT_live.feather": "a547375033bf192700817ae2beecb4d9e3180199e35047bc6fe7ffc4654aa4ed",
+    "BREVUSDT_year.feather": "111712c1352e3d0f7c6e9a04be70b154c3cd6daec99e2bd33943aa95f32a26b7",
+    "BTWUSDT_year.feather": "e3582168191c4ac812bfbbc9dbcaf351aa85b1c9efbc40b0bd18e1ee2ea5bd2e",
+    "BULLAUSDT_live.feather": "3e4cc3f6afdb6b225750337fa819e66305e84367fa03bd753c2e10e484211a69",
+    "IDOLUSDT_live.feather": "5aca6f29ca4ce4091987f3896c949d71be9f44aa85d99bd9acfce393387e58b1",
+    "INJUSDT_live.feather": "a5721e8b8732e0bced3672b3216161a00b10a950d4c1a21b6b536fc798eda0b2",
+    "IRYSUSDT_year.feather": "37fb65f6b3b9ed5c73a17937bbabc96dba98795577014d906ef530864569d0bb",
+    "JCTUSDT_live.feather": "6355eaf7a017c9055ff4335640a71cf6906b8bf6d73cf10adfee2d6dd0a54467",
+    "NEARUSDT_live.feather": "8c40818859b34ab5d1364c6a5acba998262749ddbd89e3fa9f9b2b0e5cfd52d0",
+    "PROMUSDT_year.feather": "e688cdfdc3815696565149def1f225b7c7c8c21055f6a142ad3c53bdb0eeb4ec",
+    "SOPHUSDT_year.feather": "ab8f9415b7ba823259d399aedca524a28d2ac99345e64d0c558fd289a02c4cb1",
+    "ZECUSDT_live.feather": "37ec72c903e426e5ad445a409b77cc48b2d7039398b973cf27a71451f9b026dd"
+  },
+  "fixed_params": {
+    "siphoning_threshold_pct": 3.0,
+    "cash_reserve_usdt": 250000.0
+  }
+}

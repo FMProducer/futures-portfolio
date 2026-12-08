@@ -10,6 +10,8 @@ $env:PYTHONIOENCODING = "utf-8"
 
 $taskPython = "C:\Python\Prosperous_Bot\futures_portfolio\.venv\Scripts\python.exe"
 ```
+pm2 start ecosystem.scanner.config.js --only daily-universe-scheduler
+
 python .\scanner\daily_universe.py
 
 

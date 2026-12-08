@@ -1,133 +1,67 @@
-import pytest
+from contextlib import closing
+import ast
+from datetime import datetime
 import json
-import os
-import asyncio
-from unittest.mock import MagicMock, AsyncMock, patch, mock_open
-from supervisor.aggregator import StatusAggregator
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+import time
 
-@pytest.fixture
-def aggregator():
-    with patch("supervisor.aggregator.os.makedirs"):
-        return StatusAggregator(config_path="test_config.json")
+from supervisor.aggregator import StatusAggregator, OBS, QUEUE
 
-def test_load_config_valid(aggregator):
-    config_data = {"key": "value"}
-    with patch("builtins.open", mock_open(read_data=json.dumps(config_data))):
-        res = aggregator.load_config()
-        assert res == config_data
-
-def test_load_config_missing(aggregator):
-    with patch("builtins.open", side_effect=FileNotFoundError):
-        res = aggregator.load_config()
-        assert res == {}
-
-@pytest.mark.asyncio
-async def test_process_telegram_queue(aggregator):
-    # Mocking files in queue_dir
-    msg_data = {"type": "text", "text": "hello"}
-    aggregator.notifier = AsyncMock()
-    aggregator.notifier.send_message.return_value = True
-    
-    with patch("supervisor.aggregator.glob.glob", return_value=["signals/telegram_queue/1.json"]), \
-         patch("builtins.open", mock_open(read_data=json.dumps(msg_data))), \
-         patch("supervisor.aggregator.os.path.exists", return_value=True), \
-         patch("supervisor.aggregator.os.remove") as mock_remove:
-        
-        # We need to break the infinite loop
-        with patch("asyncio.sleep", side_effect=[None, asyncio.CancelledError]):
-            try:
-                await aggregator.process_telegram_queue()
-            except asyncio.CancelledError:
-                pass
-        
-        aggregator.notifier.send_message.assert_called_with("hello", force_direct=True)
-        mock_remove.assert_called_with("signals/telegram_queue/1.json")
-
-@pytest.mark.asyncio
-async def test_generate_swarm_section(aggregator):
-    files = ["paper_state_BTCUSDT.json"]
-    live_swarm = []
-    active_tickers = ["BTCUSDT"]
-    
-    state_data = {
-        "base_ticker": "BTCUSDT",
-        "last_profit": 10.0,
-        "rebalance_cycles": 50,
-        "siphoning_reserve": 5.0
-    }
-    
-    with patch("supervisor.aggregator.safe_load_json", AsyncMock(return_value=state_data)), \
-         patch.object(aggregator, "load_config", return_value={"min_cycles_for_rank": 20}):
-        
-        text, profit, safe = await aggregator._generate_swarm_section(files, live_swarm, active_tickers, "INCUBATOR")
-        
-        assert profit == 10.0
-        assert safe == 5.0
-        assert "BTCUSDT" in text
-        assert "+10.00" in text
-
-@pytest.mark.asyncio
-async def test_collect_and_send(aggregator):
-    config = {
-        "telegram_enabled": True,
-        "api_key": "key",
-        "secret_key": "secret",
-        "testnet": True,
-        "portfolios": [{"initial_capital": 100.0}],
-        "live_swarm": ["BTCUSDT"],
-        "tickers": ["BTCUSDT"]
-    }
-    
-    aggregator.notifier = AsyncMock()
-    
-    with patch.object(aggregator, "load_config", return_value=config), \
-         patch("supervisor.aggregator.BinanceConnector") as mock_conn_cls, \
-         patch("supervisor.aggregator.glob.glob", side_effect=[["paper_state_BTCUSDT.json"], ["real_state_BTCUSDT.json"]]), \
-         patch.object(aggregator, "_generate_swarm_section", AsyncMock(side_effect=[
-             ("COMBAT TEXT", 20.0, 0.0),
-             ("INCUBATOR TEXT", 10.0, 0.0)
-         ])):
-        
-        mock_conn = mock_conn_cls.return_value
-        mock_conn.verify_connection = AsyncMock()
-        mock_conn.get_free_balance = AsyncMock(return_value=1000.0)
-        mock_conn.get_bnb_balance = AsyncMock(return_value=1.0)
-        
-        await aggregator.collect_and_send()
-        
-        aggregator.notifier.send_message.assert_called()
-        args = aggregator.notifier.send_message.call_args[0][0]
-        assert "COMBAT TEXT" in args
-        assert "INCUBATOR TEXT" in args
-        assert "ROI: <code>20.00%</code>" in args
-
-@pytest.mark.asyncio
-async def test_aggregator_run(aggregator):
-    with patch.object(aggregator, "load_config", return_value={"telegram_summary_interval_min": 0.001}), \
-         patch.object(aggregator, "collect_and_send", AsyncMock()) as mock_collect, \
-         patch("asyncio.sleep", side_effect=[None, asyncio.CancelledError]):
-        try:
-            await aggregator.run()
-        except asyncio.CancelledError:
-            pass
-    mock_collect.assert_called()
-
-@pytest.mark.asyncio
-async def test_process_telegram_queue_photo(aggregator):
-    msg_data = {"type": "photo", "path": "test.jpg", "caption": "test photo"}
-    aggregator.notifier = AsyncMock()
-    aggregator.notifier.send_photo.return_value = True
-    
-    with patch("supervisor.aggregator.glob.glob", return_value=["signals/telegram_queue/1.json"]), \
-         patch("builtins.open", mock_open(read_data=json.dumps(msg_data))), \
-         patch("supervisor.aggregator.os.path.exists", return_value=True), \
-         patch("supervisor.aggregator.os.remove") as mock_remove:
-        
-        with patch("asyncio.sleep", side_effect=[None, asyncio.CancelledError]):
-            try:
-                await aggregator.process_telegram_queue()
-            except asyncio.CancelledError:
-                pass
-        
-        aggregator.notifier.send_photo.assert_called_with("test.jpg", "test photo", force_direct=True)
-        mock_remove.assert_called_with("signals/telegram_queue/1.json")
+def test_paper_telegram_policy():
+    source=ast.parse((Path(__file__).resolve().parents[1] / "monitoring/telegram_sender.py").read_text(encoding="utf-8"))
+    fn=next(n for n in source.body if isinstance(n,ast.FunctionDef) and n.name=="is_rebalance_start")
+    ns={"re":re}
+    exec(compile(ast.Module(body=[fn],type_ignores=[]), "<sender-filter>", "exec"), ns)
+    filter_=ns[fn.name]
+    assert filter_({"text":"🔄 <b>Rebalance #2 Starting</b>: <code>UAIUSDT</code>\nTPV: 1"})
+    assert not filter_({"text":"<b>✅ Rebalance #2 Complete</b>: <code>UAIUSDT</code>"})
+    assert not filter_({"text":"⚠️ <b>CRITICAL MARGIN</b>"} )
+    assert not filter_({})
+    w=next(n for n in source.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="worker")
+    assert any(isinstance(n,ast.If) and ast.unparse(n.test)=="is_rebalance_start(data)"
+               and any(isinstance(b,ast.Continue) for b in n.body) for n in ast.walk(w))
+    now=time.time()
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp)
+        (root/OBS).parent.mkdir(parents=True)
+        (root/"core/logs").mkdir(parents=True)
+        cfg=root/"config.json"
+        cfg.write_text('{"telegram_enabled": false, "telegram_summary_interval_min": 60}')
+        state=root/"core/paper_state_UAIUSDT.json"
+        log=root/"core/logs/paper_UAIUSDT.log"
+        def setstate(t, cycles=1, start=now-100):
+            state.write_text(json.dumps(dict(base_ticker="UAIUSDT",started_at=start,last_update=t,rebalance_cycles=cycles)))
+        def logline(t):
+            d=datetime.fromtimestamp(t)
+            return f"{d:%Y-%m-%d %H:%M:%S},123 WARNING: ❌ SHORT BASE_SHORT execution status: SKIPPED. Message: Insufficient confirmed CASH\n"
+        def observe(t,errors=()):
+            with closing(sqlite3.connect(root/OBS)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS observations(ts REAL, summary TEXT)")
+                db.execute("INSERT INTO observations VALUES (?, ?)",(t,json.dumps(dict(
+                    system=dict(allocations=dict(UAIUSDT=1000),equity=8280,cash=983),
+                    reported_cumulative_net=280,reported_closed_net=275,session_count=15,errors=errors))))
+        messages=lambda:[json.loads(p.read_text(encoding="utf-8"))["text"] for p in (root/QUEUE).glob("msg_*.json")]
+        agg=StatusAggregator(root)
+        assert not agg.tick(now) and not (root/QUEUE).exists()
+        cfg.write_text('{"telegram_enabled": true, "telegram_summary_interval_min": 60}')
+        observe(now-200); setstate(now); log.write_text(logline(now-25)*2,encoding="utf-8")
+        assert not agg.tick(now) and not messages()
+        observe(now)
+        assert agg.tick(now) and len(messages())==1
+        assert "8,280.00" in messages()[0] and "1/1" in messages()[0]
+        log.write_text(logline(now-25)+logline(now-2),encoding="utf-8")
+        assert not agg.tick(now) and len(messages())==2 and any("ребаланс #2" in m for m in messages())
+        assert not StatusAggregator(root).tick(now+1) and len(messages())==2
+        setstate(now+2,2)
+        log.write_text(logline(now-25)+logline(now-2)+
+                       f"{datetime.fromtimestamp(now):%Y-%m-%d %H:%M:%S},123 INFO: Rebalance #2 complete.\n",encoding="utf-8")
+        assert not agg.tick(now+2) and len(messages())==2
+        observe(now+3599); setstate(now+3599,2)
+        assert not agg.tick(now+3599) and len(messages())==2
+        observe(now+3600); setstate(now+3600,2)
+        assert agg.tick(now+3600) and len(messages())==3
+        observe(now+7200,["PM2 status unavailable"]); setstate(now+7200,2)
+        assert not agg.tick(now+7200) and len(messages())==3

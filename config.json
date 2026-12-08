@@ -34,9 +34,9 @@
   "scoring_drawdown_weight": 2.0,
   "funding_model": "disabled",
   "funding_scenario": "",
-  "telegram_enabled": false,
-  "telegram_use_queue": false,
-  "telegram_summary_interval_min": 1,
+  "telegram_enabled": true,
+  "telegram_use_queue": true,
+  "telegram_summary_interval_min": 60,
   "portfolios": [
     {
       "name": "SyntheticMarketNeutral",
