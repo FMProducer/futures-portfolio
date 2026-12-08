@@ -97,11 +97,11 @@
     "BIGTIMEUSDT",
     "BULLAUSDT",
     "CKBUSDT",
-    "EVAAUSDT",
     "RIVERUSDT",
     "STABLEUSDT",
     "UAIUSDT",
-    "WOOUSDT"
+    "WOOUSDT",
+    "ZETAUSDT"
   ],
   "base_ticker": "BIGTIMEUSDT",
   "probation_paper": {},
