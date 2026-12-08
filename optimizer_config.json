@@ -99,39 +99,39 @@
   },
   "parameters": {
     "max_drawdown_limit": {
-      "enabled": false,
+      "enabled": true,
       "type": "int",
-      "value": 100,
-      "low": 5,
-      "high": 100
+      "value": 50,
+      "low": 45,
+      "high": 55
     },
     "equity_trailing_stop_pct": {
       "enabled": true,
       "type": "float",
-      "value": 2.0,
-      "low": 1.0,
-      "high": 4.0
+      "value": 100.0,
+      "low": 90.0,
+      "high": 110.0
     },
     "equity_trailing_stop_activation_pct": {
       "enabled": true,
       "type": "float",
-      "value": 10.0,
-      "low": 5.0,
-      "high": 15.0
+      "value": 1000.0,
+      "low": 900.0,
+      "high": 1100.0
     },
     "portfolios.0.rebalance_threshold_surplus": {
       "enabled": true,
       "type": "float",
       "value": 0.0452,
-      "low": 0.03,
-      "high": 0.06
+      "low": 0.04068,
+      "high": 0.04972
     },
     "portfolios.0.rebalance_threshold_deficit": {
       "enabled": true,
       "type": "float",
       "value": 0.0412,
-      "low": 0.03,
-      "high": 0.06
+      "low": 0.03708,
+      "high": 0.04532
     },
     "portfolios.0.safety_guards.trend_min_move_pct": {
       "enabled": true,
@@ -155,18 +155,18 @@
       "high": 3.5
     },
     "portfolios.0.safety_guards.net_move_window_sec": {
-      "enabled": false,
+      "enabled": true,
       "type": "int",
       "value": 72,
-      "low": 30,
-      "high": 100
+      "low": 65,
+      "high": 79
     },
     "portfolios.0.safety_guards.trend_lookback_bars": {
       "enabled": true,
       "type": "int",
       "value": 26,
-      "low": 24,
-      "high": 28
+      "low": 23,
+      "high": 29
     },
     "leverage": {
       "enabled": false,
@@ -188,22 +188,22 @@
       "enabled": true,
       "type": "float",
       "value": 0.0342,
-      "low": 0.0,
-      "high": 0.08
+      "low": 0.03078,
+      "high": 0.03762
     },
     "equity_trailing_stop_timeout_sec": {
       "enabled": true,
       "type": "float",
-      "value": 34.454466312271094,
-      "low": 31.009019681043984,
-      "high": 37.89991294349821
+      "value": 31.18,
+      "low": 28.062,
+      "high": 34.298
     },
     "toxic_cooldown_days": {
       "enabled": true,
       "type": "float",
-      "value": 0.09014340672051,
-      "low": 0.081129066048459,
-      "high": 0.099157747392561
+      "value": 0.0831,
+      "low": 0.07479,
+      "high": 0.09141
     },
     "max_drawdown_cooldown_days": {
       "enabled": false,
@@ -215,30 +215,30 @@
     "portfolios.0.trend_add_block.pct": {
       "enabled": true,
       "type": "float",
-      "value": 0.028709024961426542,
-      "low": 0.02583812246528389,
-      "high": 0.0315799274575692
+      "value": 0.026,
+      "low": 0.0234,
+      "high": 0.0286
     },
     "portfolios.0.trend_add_block.window_bars": {
       "enabled": true,
       "type": "float",
-      "value": 53.62327119407764,
-      "low": 48.26094407466987,
-      "high": 58.985598313485404
+      "value": 55.1,
+      "low": 49.59,
+      "high": 60.61
     },
     "portfolios.0.safety_guards.max_price_velocity_pct": {
       "enabled": true,
       "type": "float",
       "value": 1.65,
-      "low": 1.3,
-      "high": 2.0
+      "low": 1.485,
+      "high": 1.815
     },
     "portfolios.0.safety_guards.velocity_window_sec": {
       "enabled": true,
       "type": "float",
-      "value": 39.74433842359656,
-      "low": 35.76990458123691,
-      "high": 43.71877226595622
+      "value": 39.8,
+      "low": 35.82,
+      "high": 43.78
     },
     "portfolios.0.liquidation_distance_crit_pct": {
       "enabled": false,
@@ -247,12 +247,26 @@
       "low": 0.0,
       "high": 0.0
     },
+    "portfolios.0.safety_guards.trend_min_move_pct": {
+      "enabled": true,
+      "type": "float",
+      "value": 0.347,
+      "low": 0.3123,
+      "high": 0.3817
+    },
+    "portfolios.0.safety_guards.trend_eff_threshold": {
+      "enabled": true,
+      "type": "float",
+      "value": 0.609,
+      "low": 0.5481,
+      "high": 0.6699
+    },
     "portfolios.0.siphoning_threshold_pct": {
       "enabled": true,
       "type": "float",
       "value": 3.0,
-      "low": 1.0,
-      "high": 5.0
+      "low": 2.7,
+      "high": 3.3
     }
   }
 }

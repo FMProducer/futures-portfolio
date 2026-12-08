@@ -42,7 +42,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": "250066.605183442406208",
+      "paper_account_free_margin": "250293.328067849951281",
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -50,7 +50,7 @@
       "liquidation_distance_warn_pct": 40.0,
       "liquidation_distance_crit_pct": 25.0,
       "post_factum_liquidation_check": true,
-      "siphoning_threshold_pct": 3.0,
+      "siphoning_threshold_pct": 2.85,
       "targets": {
         "BASE_LONG": {
           "share": 0.25,
@@ -95,23 +95,27 @@
   "toxic_blacklist_real": {},
   "tickers": [
     "BIGTIMEUSDT",
-    "BLESSUSDT",
-    "ESPORTSUSDT",
-    "EULUSDT",
-    "FIGHTUSDT",
-    "MEMEUSDT",
+    "BULLAUSDT",
+    "CKBUSDT",
+    "EVAAUSDT",
+    "RIVERUSDT",
     "STABLEUSDT",
-    "UAIUSDT"
+    "UAIUSDT",
+    "WOOUSDT"
   ],
   "base_ticker": "BIGTIMEUSDT",
-  "probation_paper": {
-    "BTWUSDT": 1796601535.1437924
-  },
+  "probation_paper": {},
   "probation_real": {},
   "paper_backtest_gate": true,
   "siphoning_credits": {
     "paper:UAIUSDT:1796517140.8480608:3": "35.879349890886076",
-    "paper:BTWUSDT:1796517138.952972:3": "30.725833551520132"
+    "paper:BTWUSDT:1796517138.952972:3": "30.725833551520132",
+    "paper:EULUSDT:1796517141.869963:3": "30.276276821600074",
+    "paper:FIGHTUSDT:1796517139.8832242:2": "32.9008907465408",
+    "paper:MEMEUSDT:1796517145.2436624:2": "30.755809424235164",
+    "paper:BLESSUSDT:1796517144.1202464:19": "72.62901506207692",
+    "paper:EVAAUSDT:1796626444.0797908:2": "30.14250484760803",
+    "paper:STRKUSDT:1796673531.6899748:5": "30.018387505484085"
   },
   "funding_reserve_receipts": {}
 }

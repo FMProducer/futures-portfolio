@@ -1,0 +1,81 @@
+{
+  "mode": "pin-sink",
+  "live_root": "C:\\Python\\Prosperous_Bot\\futures_portfolio",
+  "pins": {
+    "ecosystem.smoke.js": {
+      "out": "ecosystem.smoke.js",
+      "path": "C:\\Python\\Prosperous_Bot\\futures_portfolio\\ecosystem.smoke.js",
+      "app": "supervisor-service",
+      "source": "ecosystem.config.js",
+      "source_sha256": "761b1a4da84b47d1c3e6b4ca08f52e23a6abef00027d04e0b5ed6217ef10e552",
+      "out_sha256": "2a2df50f4509eca90b19a5b4244fbd17367d3fdff7538dc453a9c4355d071fca",
+      "sink": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-error.log",
+      "stdout_sink": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-out.log",
+      "rewritten_lines": [
+        {
+          "line": "error_file",
+          "from": "./logs/err_supervisor_service.log",
+          "to": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-error.log"
+        },
+        {
+          "line": "out_file",
+          "from": "./logs/out_supervisor_service.log",
+          "to": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-out.log"
+        }
+      ],
+      "keys_inserted": true,
+      "token_fingerprint": "caba0e9fe2a1ef477fed2c392dec13b0",
+      "token_printed": false,
+      "token_file": "C:\\orca\\smoke_work_20261208T152240Z\\generation.txt",
+      "token_file_removed": true,
+      "routes_verified_against_the_structured_read": true,
+      "node_require_verified": {
+        "error_file": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-error.log",
+        "out_file": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-out.log"
+      },
+      "changed_parts": [
+        "error_file",
+        "out_file",
+        "recorder_env"
+      ],
+      "removed": false
+    },
+    "ecosystem.restore.js": {
+      "out": "ecosystem.restore.js",
+      "path": "C:\\Python\\Prosperous_Bot\\futures_portfolio\\ecosystem.restore.js",
+      "app": "supervisor-service",
+      "source": "ecosystem.config.js",
+      "source_sha256": "761b1a4da84b47d1c3e6b4ca08f52e23a6abef00027d04e0b5ed6217ef10e552",
+      "out_sha256": "edbb11905cd66aa09ab9ffa2050c8a07f1f94ce0da574b148e2eaa5427cca928",
+      "sink": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-error.log",
+      "stdout_sink": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-out.log",
+      "rewritten_lines": [
+        {
+          "line": "error_file",
+          "from": "./logs/err_supervisor_service.log",
+          "to": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-error.log"
+        },
+        {
+          "line": "out_file",
+          "from": "./logs/out_supervisor_service.log",
+          "to": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-out.log"
+        }
+      ],
+      "keys_inserted": false,
+      "token_fingerprint": null,
+      "token_printed": false,
+      "token_file": null,
+      "token_file_removed": null,
+      "routes_verified_against_the_structured_read": true,
+      "node_require_verified": {
+        "error_file": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-error.log",
+        "out_file": "C:\\Users\\svsma\\.pm2\\logs\\supervisor-service-out.log"
+      },
+      "changed_parts": [
+        "error_file",
+        "out_file"
+      ],
+      "removed": false
+    }
+  }
+}

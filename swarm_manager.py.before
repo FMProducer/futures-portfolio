@@ -494,7 +494,23 @@ async def reset_bot_state_files(ticker: str, is_paper: bool, config: dict, capit
     save_funding_boundary(str(base_state_path), str(shadow_state_path), new_state, new_shadow_state, journal, halt)
     logger.info(f"✨ Reset {'paper' if is_paper else 'real'} state files for {ticker} to clean initial values (capital: {final_capital}).")
 
+def worker_source_args(is_paper, config, runtime_root, ticker):
+    source = ((config or {}).get("paper_worker_source_roots") or {}).get(ticker) if is_paper else None
+    if source is None:
+        return "core/main.py", ""
+    import re
+    path = Path(source)
+    entry = path.resolve(strict=True) / "core" / "main.py"
+    if (not path.is_absolute() or not entry.is_file()
+            or any(not re.fullmatch(r"[A-Za-z0-9_./: -]+", p.as_posix()) for p in (entry, runtime_root))):
+        raise ValueError("Invalid isolated PAPER worker source or runtime path")
+    return f'"{entry.as_posix()}"', f' --paper-runtime-root "{runtime_root.as_posix()}"'
+
+
 async def start_bot(ticker: str, is_paper: bool = True, config: dict = None):
+    entrypoint, runtime_arg = worker_source_args(is_paper, config, BASE_PATH, ticker)
+    if runtime_arg and f"p_{ticker}" in await get_running_bots_info():
+        return
     if not is_paper:
         from core.funding import recover_funding_boundary, RECOVERY_FAILED
         recovered, _, _ = recover_funding_boundary(str(CORE_PATH/f'real_state_{ticker}.json'),
@@ -503,12 +519,22 @@ async def start_bot(ticker: str, is_paper: bool = True, config: dict = None):
             raise ValueError('REAL launch requires funding WAL reconciliation')
     if is_paper and config and (CORE_PATH / 'paper_budget.sqlite').exists():
         from core.paper_budget import ticker_history
-        loss_at = ticker_history(BASE_PATH, ticker)['loss_at']
+        paper_history = ticker_history(BASE_PATH, ticker)
+        loss_at = paper_history['loss_at']
         if loss_at and loss_at + config.get('toxic_cooldown_days', 0.1) * 86400 > time.time():
             logger.warning(f"PAPER loss cooldown blocks launch: {ticker}")
             return
     prefix = "paper" if is_paper else "real"
     existing = await safe_load_json(str(CORE_PATH / f"{prefix}_state_{ticker}.json"), {})
+    if runtime_arg:
+        wallet = await safe_load_json(str(CORE_PATH / f"paper_shadow_{ticker}.json"), {})
+        if (not existing.get("started_at") or not (CORE_PATH / "paper_budget.sqlite").is_file()
+                or paper_history["active_session"] != str(existing["started_at"])
+                or existing.get("base_ticker") != ticker or wallet.get("base_ticker") != ticker
+                or not isinstance(wallet.get("positions"), dict) or existing.get("startup_blocked")
+                or existing.get("rebalance_inflight") or (existing.get("funding_halt") or {}).get("active")
+                or existing.get("trailing_stop_triggered") or existing.get("paper_close_complete")):
+            raise ValueError(f"Isolated PAPER resume requires an active reconciled session: {ticker}")
     if not is_paper:
         from core.funding import live_snapshot_pair_error
         error = live_snapshot_pair_error(str(CORE_PATH / f'real_state_{ticker}.json'),
@@ -570,7 +596,7 @@ async def start_bot(ticker: str, is_paper: bool = True, config: dict = None):
             if any(float(p["qty"]) != 0 for key, p in positions.items() if key.split("_")[0] == ticker):
                 raise ValueError(f"REAL terminal close is unverified: {ticker}")
             await reset_bot_state_files(ticker, False, config, capital_override=float(wallet["balance"]))
-    if is_paper and config and (CORE_PATH / "paper_budget.sqlite").exists():
+    if not runtime_arg and is_paper and config and (CORE_PATH / "paper_budget.sqlite").exists():
         from core.paper_budget import reserve, bind
         portfolio = config.get("portfolios", [{}])[0]
         required_capital = portfolio.get("paper_initial_capital", 1000)
@@ -591,7 +617,7 @@ async def start_bot(ticker: str, is_paper: bool = True, config: dict = None):
         bind(BASE_PATH, ticker, await safe_load_json(str(CORE_PATH / f"paper_state_{ticker}.json"), {}))
     
     # Перед запуском: сбрасываем state для paper (чистый старт), для real — только если файлов нет
-    if config:
+    if config and not runtime_arg:
         if is_paper:
             state_path = CORE_PATH / f"paper_state_{ticker}.json"
             if state_path.exists():
@@ -636,7 +662,7 @@ async def start_bot(ticker: str, is_paper: bool = True, config: dict = None):
 
     # Add PM2 restart limits to prevent infinite restart loops
     # max_restarts=10, min_uptime=60s (60000ms)
-    cmd = f'pm2 start core/main.py --name "{proc_name}" --cwd "{BASE_PATH}" --update-env --interpreter "{sys.executable}" --instances 1 --max-restarts 10 --restart-delay 5000 -- --config config.json --ticker {ticker} {mode_flag}'
+    cmd = f'pm2 start {entrypoint} --name "{proc_name}" --cwd "{BASE_PATH}" --update-env --interpreter "{sys.executable}" --instances 1 --max-restarts 10 --restart-delay 5000 -- --config config.json --ticker {ticker} {mode_flag}{runtime_arg}'
     process = await asyncio.create_subprocess_shell(
         cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
     )
