@@ -146,3 +146,16 @@ futures_portfolio_optimized_candidate.json
 .gitignore
 git_original_config_17t.json
 optimizer_config.json
+trial_*.json
+toxic_*.json
+baseline_*.json
+net_move_*.json
+research_*.json
+FINAL_REPORT.md
+research_*.json
+OPTIMIZATION_*.md
+research_config.json
+trend_eff_*.json
+research_*.json
+trend_lookback_*.json
+research_config.json

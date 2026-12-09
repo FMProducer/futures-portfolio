@@ -29,7 +29,7 @@
   "equity_trailing_stop_pct": 0.5,
   "equity_trailing_stop_activation_pct": 5.0,
   "equity_trailing_stop_timeout_sec": 31.18,
-  "toxic_cooldown_days": 0.078945,
+  "toxic_cooldown_days": 0.0831,
   "use_v2_scoring": true,
   "scoring_drawdown_weight": 2.0,
   "funding_model": "disabled",

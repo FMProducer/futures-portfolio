@@ -42,7 +42,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": "250293.328067849951281",
+      "paper_account_free_margin": "250382.523620440753346",
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -97,11 +97,11 @@
     "BIGTIMEUSDT",
     "BULLAUSDT",
     "CKBUSDT",
-    "RIVERUSDT",
+    "IOTXUSDT",
+    "SKYAIUSDT",
     "STABLEUSDT",
     "UAIUSDT",
-    "WOOUSDT",
-    "ZETAUSDT"
+    "WOOUSDT"
   ],
   "base_ticker": "BIGTIMEUSDT",
   "probation_paper": {},
@@ -115,7 +115,10 @@
     "paper:MEMEUSDT:1796517145.2436624:2": "30.755809424235164",
     "paper:BLESSUSDT:1796517144.1202464:19": "72.62901506207692",
     "paper:EVAAUSDT:1796626444.0797908:2": "30.14250484760803",
-    "paper:STRKUSDT:1796673531.6899748:5": "30.018387505484085"
+    "paper:STRKUSDT:1796673531.6899748:5": "30.018387505484085",
+    "paper:RIVERUSDT:1796718315.2061555:3": "30.139901336978067",
+    "paper:ZETAUSDT:1796780422.9026062:2": "30.214840336384018",
+    "paper:BTWUSDT:1796784393.0705328:2": "28.84081091743998"
   },
   "funding_reserve_receipts": {}
 }
