@@ -77,7 +77,7 @@
         "trend_eff_threshold": 0.609,
         "net_move_block_pct": 2.14,
         "net_move_window_sec": 72,
-        "trend_lookback_bars": 26
+        "trend_lookback_bars": 27
       },
       "fuse_enabled": true,
       "rebalance_threshold_surplus": 0.0452,
