@@ -42,7 +42,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": "250382.523620440753346",
+      "paper_account_free_margin": "250414.416708510449309",
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -97,14 +97,16 @@
     "BIGTIMEUSDT",
     "BULLAUSDT",
     "CKBUSDT",
+    "EVAAUSDT",
     "IOTXUSDT",
-    "SKYAIUSDT",
     "STABLEUSDT",
     "UAIUSDT",
     "WOOUSDT"
   ],
   "base_ticker": "BIGTIMEUSDT",
-  "probation_paper": {},
+  "probation_paper": {
+    "POWERUSDT": 1796946723.056915
+  },
   "probation_real": {},
   "paper_backtest_gate": true,
   "siphoning_credits": {
@@ -118,7 +120,8 @@
     "paper:STRKUSDT:1796673531.6899748:5": "30.018387505484085",
     "paper:RIVERUSDT:1796718315.2061555:3": "30.139901336978067",
     "paper:ZETAUSDT:1796780422.9026062:2": "30.214840336384018",
-    "paper:BTWUSDT:1796784393.0705328:2": "28.84081091743998"
+    "paper:BTWUSDT:1796784393.0705328:2": "28.84081091743998",
+    "paper:POWERUSDT:1796885076.6478894:2": "31.893088069695963"
   },
   "funding_reserve_receipts": {}
 }
