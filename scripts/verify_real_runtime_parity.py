@@ -76,6 +76,44 @@ class Exchange:
                                qty=str(qty), price=str(price), pnl=str(pnl), commission=str(fee), order_id=identity))
         return dict(result)
 
+    async def ioc_commission_bound(self, symbol):
+        if symbol != self.ticker:
+            raise ValueError("Wrong simulated symbol")
+        return D(".0004")
+
+    async def short_ioc_price_cap(self, symbol):
+        if symbol != self.ticker:
+            raise ValueError("Wrong simulated symbol")
+        return self.price() * D(".9995")
+
+    @staticmethod
+    def _expired():
+        return {"status": "EXPIRED", "executedQty": "0"}
+
+    async def place_ioc_order(self, symbol, side, qty, price, position_side, client_order_id):
+        return await self.place_fee_bounded_ioc_order(
+            symbol, side, qty, price, position_side, client_order_id, D(".0004"))
+
+    async def place_fee_bounded_ioc_order(self, symbol, side, qty, price, leg, client_id, fee):
+        if fee < await self.ioc_commission_bound(symbol):
+            raise ValueError("Simulated taker fee exceeds bound")
+        if side == "SELL" and leg == "SHORT":
+            raise ValueError("SHORT expansion requires the two-sided simulated price bound")
+        execution = self.price() * (D("1.0005") if side == "BUY" else D(".9995"))
+        if (side == "BUY" and execution > price) or (side == "SELL" and execution < price):
+            return self._expired()
+        return self.create_order(symbol=symbol, side=side, quantity=str(qty), positionSide=leg,
+                                 newClientOrderId=client_id, type="MARKET")
+
+    async def place_price_and_fee_bounded_short_ioc(self, symbol, qty, floor, ceiling, client_id, fee):
+        if fee < await self.ioc_commission_bound(symbol):
+            raise ValueError("Simulated taker fee exceeds bound")
+        execution = await self.short_ioc_price_cap(symbol)
+        if not floor <= execution <= ceiling:
+            return self._expired()
+        return self.create_order(symbol=symbol, side="SELL", quantity=str(qty), positionSide="SHORT",
+                                 newClientOrderId=client_id, type="MARKET")
+
     async def get_order_status(self, symbol, identity): return dict(self.orders[int(identity)])
     async def get_order_trades(self, symbol, identity): return deepcopy(self.trades[int(identity)])
     async def get_open_orders(self, *args, **kwargs): return []
@@ -107,7 +145,9 @@ class Exchange:
                     total_maint_margin=float(maintenance))
 
     async def get_exchange_info(self):
-        return {'symbols': [{'symbol': self.ticker, 'filters': [
+        return {'symbols': [{'symbol': self.ticker, 'quoteAsset': 'USDT', 'marginAsset': 'USDT',
+            'orderTypes': ['MARKET', 'LIMIT'], 'timeInForce': ['IOC'], 'filters': [
+            {'filterType': 'PRICE_FILTER', 'tickSize': '0.00000000000000000001'},
             {'filterType': 'LOT_SIZE', 'stepSize': '.001'}, {'filterType': 'MIN_NOTIONAL', 'notional': '5'}]}]}
 
     async def get_order_book(self, *args, **kwargs):
@@ -343,11 +383,16 @@ async def replay(config_path, feather, count, archive_applied=False, memory_rese
                 skipped[0] += target-start-1
                 curve[start:min(target, count)] = reported_tpv()
                 index[0] = target
-                if target >= count or wallet['balance'] < 5:
+                # Confirmed REAL cash is stored as an exact decimal string.
+                # Decode once and pass the same numeric type as the supervisor.
+                restart_cash = D(str(wallet['balance']))
+                if not restart_cash.is_finite():
+                    raise ReplayFailure("Invalid confirmed cash at simulated REAL restart")
+                if target >= count or restart_cash < D(5):
                     skipped[0] += count-target
                     curve[start:] = reported_tpv()
                     break
-                await namespace['reset_bot_state_files'](ticker, False, config, capital_override=wallet['balance'])
+                await namespace['reset_bot_state_files'](ticker, False, config, capital_override=float(restart_cash))
                 credited_safe[0] += pending_safe[0]
                 pending_safe[0] = D(0)
                 session_start[0] = index[0]

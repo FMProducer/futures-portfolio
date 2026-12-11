@@ -3,6 +3,20 @@ import copy
 import math
 from decimal import Decimal, InvalidOperation
 
+# An internal designation below the accounting resolution is not an execution.
+MIN_VIRTUAL_DESIGNATION = Decimal("0.00000001")
+
+
+def funded_virtual_designation(requested, confirmed_cash):
+    """Leave one accounting atom uncommitted at the budget boundary.
+
+    The amount reserved for a new transfer is never rounded up. This bounds
+    cross-ledger serialization noise without modifying negative CASH or
+    treating any unverified amount as spendable.
+    """
+    approved = min(requested, confirmed_cash - MIN_VIRTUAL_DESIGNATION)
+    return approved if approved >= MIN_VIRTUAL_DESIGNATION else Decimal(0)
+
 
 def finite_virtual_balance(value):
     try:

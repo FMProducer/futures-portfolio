@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import math
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
 import sys
@@ -56,6 +57,18 @@ def prepare(args):
         raise ValueError('PAPER and BACKTEST initial capital must match')
     if config.get('funding_scenario'):
         raise ValueError('External funding_scenario is unsupported; use --funding-rates for signed_actual')
+    reserve_keys = ('cash_reserve_usdt', 'paper_account_free_margin')
+    original_reserves = {key: portfolio.get(key) for key in reserve_keys}
+    common_reserve = getattr(args, 'common_reserve', None)
+    if common_reserve is not None:
+        try:
+            reserve = Decimal(str(common_reserve))
+            if not reserve.is_finite() or reserve < 0:
+                raise ValueError("Common reserve must be finite and nonnegative")
+        except InvalidOperation as exc:
+            raise ValueError("Common reserve must be a USDT amount") from exc
+        for key in reserve_keys:
+            portfolio[key] = str(reserve)
     rates = None
     if args.funding_rates:
         if config.get('funding_model') != 'signed_actual':
@@ -81,6 +94,9 @@ def prepare(args):
         selected_sha256=hashlib.sha256(data.read_bytes()).hexdigest(), ticker=ticker, bars=len(frame),
         start_utc=times.iloc[0].isoformat(), end_utc=times.iloc[-1].isoformat(),
         requested_start=str(start), requested_end=str(end), date_bounds='inclusive UTC candle-open times',
+        reserve_inputs_original=original_reserves,
+        reserve_inputs_effective={key: portfolio.get(key) for key in reserve_keys},
+        effective_config_sha256=hashlib.sha256((output/'config.json').read_bytes()).hexdigest(),
         funding_source=str(args.funding_rates.resolve()) if args.funding_rates else None,
         funding_sha256=hashlib.sha256(args.funding_rates.read_bytes()).hexdigest() if args.funding_rates else None))
     return output
@@ -123,6 +139,7 @@ def main(argv=None):
     parser.add_argument('--start', help='First UTC candle timestamp; omitted = first available')
     parser.add_argument('--end', help='Last UTC candle timestamp; omitted = last available')
     parser.add_argument('--funding-rates', type=Path, help='Local historical funding/mark-price JSON for signed_actual')
+    parser.add_argument('--common-reserve', help='Explicit same starting reserve for all three offline modes; source config unchanged')
     parser.add_argument('--output', type=Path, help='New artifact directory; existing directories are never overwritten')
     args = parser.parse_args(argv)
     directory = None

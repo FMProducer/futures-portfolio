@@ -9,7 +9,7 @@ from decimal import Decimal, ROUND_HALF_EVEN, getcontext, InvalidOperation
 if TYPE_CHECKING:
     from core.connector import BinanceConnector
 
-from core.capital import validate_virtual_balance
+from core.capital import funded_virtual_designation, validate_virtual_balance
 from core.calculator import book_vwap
 from core.funding import json_decimal
 from core import profit_budget
@@ -607,12 +607,21 @@ class PortfolioExecutor:
                     "commission": float(commission)
                 }
 
+    def _supports_capped_short_ioc(self):
+        # A normal SELL limit supplies a floor, not a ceiling. Both parts
+        # of this adapter contract are required; never fall back to SELL IOC.
+        return all(callable(getattr(type(self.connector), name, None)) for name in (
+            "short_ioc_price_cap", "place_price_and_fee_bounded_short_ioc",
+            "ioc_commission_bound", "place_fee_bounded_ioc_order", "place_ioc_order",
+        ))
+
     async def _execute_cash_ioc(self, action, symbol, leg, side, reduce_only, qty, config, wallet, min_notional):
         if not callable(getattr(type(self.connector), "place_ioc_order", None)):
             return {"status": "SKIPPED", "message": "Adapter does not support bounded IOC execution"}
         if leg not in ("LONG", "SHORT") or bool(action.get("is_reduction")) != reduce_only:
             return {"status": "SKIPPED", "message": "Invalid CASH order direction"}
-        if side == "SELL" and not reduce_only:
+        capped_short = side == "SELL" and not reduce_only
+        if capped_short and not self._supports_capped_short_ioc():
             return {"status": "SKIPPED", "message": "SHORT increase needs an upper execution-price bound"}
         if (not callable(getattr(type(self.connector), "ioc_commission_bound", None))
                 or not callable(getattr(type(self.connector), "place_fee_bounded_ioc_order", None))):
@@ -638,6 +647,11 @@ class PortfolioExecutor:
             price = (quote / tick).to_integral_value(rounding="ROUND_FLOOR" if side == "BUY" else "ROUND_CEILING") * tick
             if price <= 0:
                 raise ValueError("Invalid IOC price")
+            cap = None
+            if capped_short:
+                cap = Decimal(str(await self.connector.short_ioc_price_cap(symbol)))
+                if not cap.is_finite() or cap < price:
+                    raise ValueError("Invalid SHORT execution-price ceiling")
             if reduce_only:
                 entry = Decimal(str(wallet.get(f"{leg.lower()}_entry_price", 0)))
                 if not entry.is_finite() or entry <= 0:
@@ -645,7 +659,8 @@ class PortfolioExecutor:
                 # For a LONG reduction the net derivative in price is 1 - fee.
                 unit_cost = price * fee - entry / lev - (price - entry) * (1 if leg == "LONG" else -1)
             else:
-                unit_cost = price / lev + price * fee
+                debit_price = cap if capped_short else price
+                unit_cost = debit_price / lev + debit_price * fee
             budget = action["cash_budget"]
             if unit_cost > 0:
                 qty = min(qty, budget / unit_cost)
@@ -655,8 +670,13 @@ class PortfolioExecutor:
         except (KeyError, IndexError, TypeError, ValueError, InvalidOperation, StopIteration) as error:
             return {"status": "SKIPPED", "message": f"Unverified IOC bounds: {error}"}
 
-        order = await self.connector.place_fee_bounded_ioc_order(
-            symbol, side, qty, price, leg, action.get("client_order_id") or "reb-" + uuid4().hex, fee)
+        client_id = action.get("client_order_id") or "reb-" + uuid4().hex
+        if capped_short:
+            order = await self.connector.place_price_and_fee_bounded_short_ioc(
+                symbol, qty, price, cap, client_id, fee)
+        else:
+            order = await self.connector.place_fee_bounded_ioc_order(
+                symbol, side, qty, price, leg, client_id, fee)
         executed = Decimal(order["executedQty"])
         terminal = order.get("status") in {"FILLED", "EXPIRED", "EXPIRED_IN_MATCH", "CANCELED"}
         if executed == 0 and terminal:
@@ -675,6 +695,7 @@ class PortfolioExecutor:
         confirmed = financials_confirmed(trades, executed)
         commission = sum(Decimal(str(t["commission"])) for t in trades) if confirmed else Decimal(0)
         bound_breach = ((avg_price > price if side == "BUY" else avg_price < price)
+                        or (capped_short and avg_price > cap)
                         or commission > executed * avg_price * fee)
         return {
             "status": "SUCCESS", "type": leg, "symbol": f"{symbol}_{leg}", "side": side,
@@ -692,10 +713,23 @@ class PortfolioExecutor:
         if not actions:
             return []
 
-        if not paper_mode and initial_build and any(
-                action.get("position_side") == "SHORT" and not action.get("is_reduction") for action in actions):
-            return [{"status": "SKIPPED", "message": "Initial hedge needs a bounded SHORT increase"}
-                    for action in actions]
+        if not paper_mode and initial_build:
+            initial_shorts = [a for a in actions if a.get("position_side") == "SHORT"
+                              and not a.get("is_reduction")]
+            if initial_shorts:
+                try:
+                    if not self._supports_capped_short_ioc():
+                        raise ValueError("No bounded adapter")
+                    for short in initial_shorts:
+                        symbol = short.get("base_symbol") or short["symbol"].split("_")[0]
+                        cap = Decimal(str(await self.connector.short_ioc_price_cap(symbol)))
+                        book = await self.connector.get_order_book(symbol, limit=5)
+                        bid = Decimal(str(book["bids"][0][0]))
+                        if not cap.is_finite() or not bid.is_finite() or not 0 < bid <= cap:
+                            raise ValueError("Unverified initial SHORT bound")
+                except Exception:
+                    return [{"status": "SKIPPED", "message": "Initial hedge needs a bounded SHORT increase"}
+                            for action in actions]
 
         if portfolio_cfg:
             portfolio_cfg["limit_order_enabled"] = False
@@ -745,11 +779,14 @@ class PortfolioExecutor:
                     continue
                 if paper_mode or virtual:
                     fill_ratio = 1 + PAPER_SLIPPAGE_RATE if leg == 'LONG' else 1 - PAPER_SLIPPAGE_RATE
-                    limit = budget if virtual else budget / (fill_ratio * (1 / lev + PAPER_COMMISSION_RATE))
-                    approved["diff_usdt"] = min(abs(Decimal(str(action["diff_usdt"]))), limit)
+                    requested = abs(Decimal(str(action["diff_usdt"])))
+                    approved["diff_usdt"] = (funded_virtual_designation(requested, budget) if virtual else
+                                             min(requested, budget / (fill_ratio * (1 / lev + PAPER_COMMISSION_RATE))))
                     approved["approved_usdt"] = approved["diff_usdt"]
                     if approved["diff_usdt"] <= 0:
-                        results_map[id(action)] = {"status": "SKIPPED", "message": "Insufficient confirmed CASH"}
+                        message = ("VIRTUAL designation below accounting resolution" if virtual else
+                                   "Insufficient confirmed CASH")
+                        results_map[id(action)] = {"status": "SKIPPED", "message": message}
                         continue
             try:
                 result = await self._execute_single_action(approved, price, paper_mode, portfolio_cfg or {}, step_sizes or {}, batch_state, None)

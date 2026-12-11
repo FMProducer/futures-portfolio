@@ -22,7 +22,7 @@ try:
     from core.funding import FundingJournal, apply_funding_backtest
     from core import share_trail
     from core import profit_budget, siphoning
-    from core.capital import drawdown_threshold, trailing_stop_active, validate_virtual_balance
+    from core.capital import drawdown_threshold, funded_virtual_designation, trailing_stop_active, validate_virtual_balance
 except ImportError:
     import sys
     sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -31,7 +31,7 @@ except ImportError:
     from core.funding import FundingJournal, apply_funding_backtest
     from core import share_trail
     from core import profit_budget, siphoning
-    from core.capital import drawdown_threshold, trailing_stop_active, validate_virtual_balance
+    from core.capital import drawdown_threshold, funded_virtual_designation, trailing_stop_active, validate_virtual_balance
 
 # HTF 5m Indicator
 # Note: HTF5MIndicator and apply_variant_targets are defined in backtest/htf_5m_indicator.py
@@ -1360,8 +1360,8 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                         continue
 
                     if key == "VIRTUAL":
-                        act["approved_usdt"] = min(requested_usdt, remaining_funds)
-                        designated = state.designate_virtual(act["approved_usdt"])
+                        act["approved_usdt"] = funded_virtual_designation(requested_usdt, remaining_funds)
+                        designated = state.designate_virtual(act["approved_usdt"]) if act["approved_usdt"] else Decimal(0)
                         if designated <= Decimal('0'):
                             state.skipped_expansions_counter += 1
                             record(act, "skipped", reason="no_free_cash")
