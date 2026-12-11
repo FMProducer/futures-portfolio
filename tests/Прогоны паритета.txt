@@ -1,0 +1,38 @@
+Set-Location 'C:\Python\Prosperous_Bot\futures_portfolio'
+$py = '.\.venv\Scripts\python.exe'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+**************************
+
+$btwOut = Join-Path $env:TEMP "parity-BTWUSDT-$stamp"
+& $py -B .\scripts\check_financial_parity.py BTWUSDT `
+  --data '.\data\BTWUSDT_year.feather' `
+  --config 'C:\Users\svsma\orca\workspaces\futures_portfolio\futures_portfolio\reports\btw_full_parity_20261122\config.incident_snapshot.json' `
+  --start '2026-06-04T14:15Z' --end '2026-11-20T06:20Z' `
+  --output $btwOut
+"Код выхода: $LASTEXITCODE"
+Get-Content (Join-Path $btwOut 'SUMMARY.md')
+
+*****************************
+
+$wooInput = Join-Path $env:TEMP 'fmdot-woo-exact-window-20261211-2001'
+$wooOut = Join-Path $env:TEMP "parity-WOOUSDT-$stamp"
+& $py -B .\scripts\check_financial_parity.py WOOUSDT `
+  --data (Join-Path $wooInput 'WOOUSDT_live.feather') `
+  --config (Join-Path $wooInput 'config_control.json') `
+  --start '2026-12-07T14:56Z' --end '2026-12-11T13:38Z' `
+  --common-reserve 250000 --output $wooOut
+"Код выхода: $LASTEXITCODE"
+Get-Content (Join-Path $wooOut 'SUMMARY.md')
+
+*******************************************
+
+Set-Location 'C:\Python\Prosperous_Bot\futures_portfolio'
+$prior = Join-Path $env:TEMP 'parity-AKEUSDT-20261211-234946'
+$out = Join-Path $env:TEMP ('parity-AKEUSDT-equal-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+& .\.venv\Scripts\python.exe -B .\scripts\check_financial_parity.py AKEUSDT `
+  --data '.\data\AKEUSDT_live.feather' --config (Join-Path $prior 'config.json') `
+  --start '2026-06-04T14:15:00Z' --end '2026-10-19T23:59:00Z' `
+  --common-reserve 250000 --output $out
+"Код выхода: $LASTEXITCODE"
+Get-Content (Join-Path $out 'SUMMARY.md')
