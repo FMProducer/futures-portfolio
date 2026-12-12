@@ -42,7 +42,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": "250540.647121877279387",
+      "paper_account_free_margin": "250598.659215177229490",
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -50,7 +50,7 @@
       "liquidation_distance_warn_pct": 40.0,
       "liquidation_distance_crit_pct": 25.0,
       "post_factum_liquidation_check": true,
-      "siphoning_threshold_pct": 2.85,
+      "siphoning_threshold_pct": 2.92125,
       "targets": {
         "BASE_LONG": {
           "share": 0.25,
@@ -94,11 +94,11 @@
   "toxic_blacklist_paper": {},
   "toxic_blacklist_real": {},
   "tickers": [
+    "ATUSDT",
     "BIGTIMEUSDT",
     "BULLAUSDT",
-    "EDENUSDT",
+    "EVAAUSDT",
     "IOTXUSDT",
-    "POWERUSDT",
     "PREDICTUSDT",
     "STABLEUSDT",
     "UAIUSDT"
@@ -123,7 +123,9 @@
     "paper:SKYAIUSDT:1796835260.2633648:3": "31.202986535603987",
     "paper:CKBUSDT:1796893989.1745389:4": "29.808093500735165",
     "paper:POWERUSDT:1796970491.826848:6": "30.716777847060026",
-    "paper:WOOUSDT:1796655359.7371159:95": "34.5025554834309"
+    "paper:WOOUSDT:1796655359.7371159:95": "34.5025554834309",
+    "paper:EDENUSDT:1796984345.8936949:7": "28.759349686528076",
+    "paper:POWERUSDT:1796997235.7121167:2": "29.252743613422027"
   },
   "funding_reserve_receipts": {}
 }
