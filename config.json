@@ -26,6 +26,7 @@
   "replacement_efficiency_threshold_pct": 50.0,
   "max_drawdown_limit": 100.0,
   "max_drawdown_cooldown_days": 365.0,
+  "equity_trailing_stop_reinvest": false,
   "equity_trailing_stop_pct": 0.5,
   "equity_trailing_stop_activation_pct": 5.0,
   "equity_trailing_stop_timeout_sec": 31.18,
@@ -97,9 +98,9 @@
     "ATUSDT",
     "BIGTIMEUSDT",
     "BULLAUSDT",
+    "DYMUSDT",
     "EVAAUSDT",
     "IOTXUSDT",
-    "PREDICTUSDT",
     "STABLEUSDT",
     "UAIUSDT"
   ],

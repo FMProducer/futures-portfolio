@@ -333,6 +333,21 @@ class BacktestState:
         self.siphoning_reserve += amount
         return amount
 
+    def bank_trailing_stop_profit(self, price: Decimal) -> Decimal:
+        """Move closed-session profit out of the next session's trading capital."""
+        if self.pos_long or self.pos_short:
+            raise ValueError("trailing stop profit requires closed positions")
+        surplus = self.get_tpv(price) - self.initial_capital
+        if surplus <= 0:
+            return Decimal("0")
+        # Prefer VIRTUAL, as with ordinary siphoning; the session is already flat.
+        taken = self.siphon_from_virtual(surplus)
+        remainder = surplus - taken
+        self.val_cash -= remainder
+        self.siphoning_reserve += remainder
+        self.account_free_margin += surplus
+        return surplus
+
     def pay_funding(self, amount: Decimal) -> Decimal:
         from core.funding import apply_funding_backtest
         apply_funding_backtest(amount, self)
@@ -706,6 +721,9 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
         trail_distance: float = float(config.get("rebalance_share_trail_distance", 0.0))
         if not math.isfinite(trail_distance) or trail_distance < 0:
             raise ValueError("rebalance_share_trail_distance must be a finite non-negative share fraction")
+        trailing_stop_reinvest = config.get("equity_trailing_stop_reinvest", True)
+        if not isinstance(trailing_stop_reinvest, bool):
+            raise ValueError("equity_trailing_stop_reinvest must be a JSON boolean")
         trailing_stop_pct: float = config.get("equity_trailing_stop_pct", 0.0)
         trailing_stop_activation_pct: float = config.get("equity_trailing_stop_activation_pct", 0.0)
         trailing_stop_timeout_sec: int = int(config.get("equity_trailing_stop_timeout_sec", 0))
@@ -1674,6 +1692,20 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                             for leg, qty in (("BASE_LONG", state.pos_long), ("BASE_SHORT", state.pos_short)):
                                 state.close_position_for_funding_shortfall(
                                     leg, qty, mid_price, sim, i, trigger="equity_trailing_stop")
+                            if not trailing_stop_reinvest:
+                                banked = state.bank_trailing_stop_profit(mid_price)
+                                if banked > 0:
+                                    active_tpv = state.get_tpv(mid_price)
+                                    logger.info(
+                                        "Bar %s: Trailing stop profit to SAFE: %.4f; active TPV=%.4f, SAFE=%.4f",
+                                        i, banked, active_tpv, state.siphoning_reserve,
+                                    )
+                                    state.log_event(
+                                        i, "trailing_stop_profit_to_safe",
+                                        float(active_tpv + state.siphoning_reserve),
+                                        "reinvestment disabled", amount=float(banked),
+                                        active_tpv=float(active_tpv), reserve=float(state.siphoning_reserve),
+                                    )
                             state.check_accounting(mid_price, i, "equity_trailing_stop")
                             if state.share_trail is not None:
                                 share_trail.reset_all(state.share_trail)

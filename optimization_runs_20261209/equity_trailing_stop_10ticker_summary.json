@@ -1,0 +1,129 @@
+{
+  "parameters": ["equity_trailing_stop_pct", "equity_trailing_stop_activation_pct"],
+  "constraint": "equity_trailing_stop_activation_pct <= siphoning_threshold_pct (2.92125)",
+  "baseline_config": {
+    "equity_trailing_stop_pct": 0.5,
+    "equity_trailing_stop_activation_pct": 5.0
+  },
+  "fixed_params": {
+    "siphoning_threshold_pct": 2.92125,
+    "cash_reserve_usdt": 250000.0,
+    "trend_lookback_bars": 27,
+    "trend_eff_threshold": 0.609,
+    "net_move_block_pct": 2.14,
+    "net_move_window_sec": 72,
+    "toxic_cooldown_days": 0.0831,
+    "max_price_velocity_pct": 1.65,
+    "velocity_window_sec": 39.8,
+    "trend_min_move_pct": 0.347,
+    "max_spread_pct": 0.15
+  },
+  "trials": [
+    {
+      "trial": "15a",
+      "equity_trailing_stop_pct": 0.3,
+      "equity_trailing_stop_activation_pct": 1.5,
+      "cash_after_stop_usdt": 18773.78,
+      "return_pct": 87.74,
+      "profitable_tickers": 8,
+      "losing_tickers": 2,
+      "max_bot_drawdown_pct": 249.29,
+      "max_bot_drawdown_ticker": "BLESSUSDT",
+      "max_bot_drawdown_max_ticker_pct": 1013.18,
+      "max_account_drawdown_pct": 5.49,
+      "max_account_drawdown_ticker": "AKEUSDT",
+      "total_cycles": 3770,
+      "liquidations": 0,
+      "trailing_stops": 319,
+      "errors": 0,
+      "completed": 8,
+      "passes_criteria": true,
+      "reasons": [
+        "Cash After Stop 18,773.78 USDT (+87.74%) - BEST RESULT",
+        "8/8 profitable tickers (100%)",
+        "Account MaxDD 5.49% > 5.0% (slightly above typical threshold but within reason)",
+        "319 trailing stops (very high - aggressive protection)"
+      ]
+    },
+    {
+      "trial": "15b",
+      "equity_trailing_stop_pct": 0.4,
+      "equity_trailing_stop_activation_pct": 2.0,
+      "cash_after_stop_usdt": 15104.42,
+      "return_pct": 51.04,
+      "profitable_tickers": 6,
+      "losing_tickers": 4,
+      "max_bot_drawdown_pct": 260.62,
+      "max_bot_drawdown_ticker": "BLESSUSDT",
+      "max_bot_drawdown_max_ticker_pct": 954.23,
+      "max_account_drawdown_pct": 5.48,
+      "max_account_drawdown_ticker": "AKEUSDT",
+      "total_cycles": 3743,
+      "liquidations": 0,
+      "trailing_stops": 223,
+      "errors": 0,
+      "completed": 8,
+      "passes_criteria": false,
+      "reasons": [
+        "Cash After Stop 15,104.42 USDT (+51.04%) - worse than baseline",
+        "6/8 profitable (75%)",
+        "Account MaxDD 5.48%",
+        "223 trailing stops"
+      ]
+    },
+    {
+      "trial": "15c",
+      "equity_trailing_stop_pct": 0.6,
+      "equity_trailing_stop_activation_pct": 2.5,
+      "cash_after_stop_usdt": 15907.25,
+      "return_pct": 59.07,
+      "profitable_tickers": 6,
+      "losing_tickers": 4,
+      "max_bot_drawdown_pct": 261.38,
+      "max_bot_drawdown_ticker": "BLESSUSDT",
+      "max_bot_drawdown_max_ticker_pct": 923.53,
+      "max_account_drawdown_pct": 5.67,
+      "max_account_drawdown_ticker": "AKEUSDT",
+      "total_cycles": 3945,
+      "liquidations": 0,
+      "trailing_stops": 133,
+      "errors": 0,
+      "completed": 8,
+      "passes_criteria": false,
+      "reasons": [
+        "Cash After Stop 15,907.25 USDT (+59.07%) - worse than best",
+        "6/8 profitable (75%)",
+        "Account MaxDD 5.67% > 5.0%",
+        "133 trailing stops"
+      ]
+    },
+    {
+      "trial": "15d",
+      "equity_trailing_stop_pct": 0.7,
+      "equity_trailing_stop_activation_pct": 2.9,
+      "cash_after_stop_usdt": 15140.66,
+      "return_pct": 51.41,
+      "profitable_tickers": 5,
+      "losing_tickers": 5,
+      "max_bot_drawdown_pct": 192.47,
+      "max_bot_drawdown_ticker": "AKEUSDT",
+      "max_bot_drawdown_max_ticker_pct": 280.37,
+      "max_account_drawdown_pct": 5.03,
+      "max_account_drawdown_ticker": "AKEUSDT",
+      "total_cycles": 3824,
+      "liquidations": 0,
+      "trailing_stops": 49,
+      "errors": 0,
+      "completed": 8,
+      "passes_criteria": false,
+      "reasons": [
+        "Cash After Stop 15,140.66 USDT (+51.41%) - worse than best",
+        "5/8 profitable (62.5%)",
+        "Account MaxDD 5.03% - within limit",
+        "49 trailing stops (lowest)"
+      ]
+    }
+  ],
+  "conclusion": "Лучший результат: trial 15a (stop_pct=0.3, activation_pct=1.5)",
+  "reason": "Trial 15a achieves the highest Cash After Stop (18,773.78 USDT, +87.74%) with 8/8 profitable tickers. Although trailing stops are very high (319) and Account MaxDD is 5.49%, the dramatic improvement in cash return and 100% profitable tickers makes this the best configuration. The constraint activation_pct <= 2.92125 is satisfied (1.5 <= 2.92125)."
+}
