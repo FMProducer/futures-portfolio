@@ -95,12 +95,12 @@
   "toxic_blacklist_paper": {},
   "toxic_blacklist_real": {},
   "tickers": [
-    "ATUSDT",
     "BIGTIMEUSDT",
     "BULLAUSDT",
-    "DYMUSDT",
     "EVAAUSDT",
     "IOTXUSDT",
+    "POWERUSDT",
+    "SKYAIUSDT",
     "STABLEUSDT",
     "UAIUSDT"
   ],
