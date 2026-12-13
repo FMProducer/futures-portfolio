@@ -12,6 +12,7 @@
     36
   ],
   "scanner_min_volume_usdt": 15000000,
+  "tickerspool": true,
   "real_use_cumulative_paper_cycles": true,
   "min_cycles_for_rotation": 8,
   "max_bots": 8,
@@ -97,10 +98,10 @@
   "tickers": [
     "BIGTIMEUSDT",
     "BULLAUSDT",
+    "EULUSDT",
     "EVAAUSDT",
     "IOTXUSDT",
     "POWERUSDT",
-    "SKYAIUSDT",
     "STABLEUSDT",
     "UAIUSDT"
   ],
