@@ -38,7 +38,7 @@
         "out_file",
         "recorder_env"
       ],
-      "removed": false
+      "removed": true
     },
     "ecosystem.restore.js": {
       "out": "ecosystem.restore.js",
@@ -75,7 +75,7 @@
         "error_file",
         "out_file"
       ],
-      "removed": false
+      "removed": true
     }
   }
 }

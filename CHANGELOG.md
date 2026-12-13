@@ -1,5 +1,11 @@
 CHANGELOG — Prosperous BOT Futures Portfolio
 
+## 2026-12-13 — PAPER КП‑57: отказ STEP 5 и ранний откат
+
+- Рабочая попытка `smoke_work_20261213T211258Z` на лаунчере `ED9C1B8E…` и комплекте `40B231AF…` остановилась с кодом 1 до остановки супервизора и старта ETW. Причина `composition_confirmed_mismatch:paper-bigtime:script`. PM2-проекция не передала `pm_exec_path`, `pm_cwd` и `exec_interpreter`, поэтому снимок всех восьми приложений оказался неполным.
+- Сверены исходные SHA‑256 `core/paper_budget.py`, `supervisor/swarm_manager.py` и `ecosystem.config.js`. Разрешение отозвано. Временный регистратор, файл с токеном и оба производных конфига отсутствуют. Рабочий цикл не принят. К2 и К3 остаются открытыми.
+- Первичные материалы в `C:/orca/kp57_owner_ed9c_20261213`. Карточка `task_afb4d00a27f9`. [Протокол в Obsidian](obsidian://open?vault=MyVault&file=Hermes%2FProjects%2Ffutures-portfolio%2Ffutures-portfolio-kp57-ed9c1b8e-working-attempt-2026-12-13).
+
 ## 2026-12-13 - Shadow whitelist universe
 
 - Added shadow-only `build_tickerspool.py --universe --reference ...` with CMC market cap > USD 10M and circulating / fixed max supply 70–100%, and read-only Binance Spot / USD-M USDT market check. Reference is not an input to candidate generation.
