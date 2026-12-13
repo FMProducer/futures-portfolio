@@ -20,6 +20,7 @@ CMC = 'https://pro-api.coinmarketcap.com/public-api/v3/cryptocurrency/quotes/lat
 SIDES = {'LONG': 'bids', 'SHORT': 'asks'}
 SYMBOL = re.compile(r'[A-Z0-9]+USDT')
 MIN_SAMPLE = 20
+MIN_FLOAT = Decimal(".70")
 COLLECTION_MAX_AGE = 20 * 60
 
 
@@ -212,11 +213,16 @@ def cmc_fundamentals(payload, base, pinned, when):
     ts = epoch(usd.get('last_updated') or row.get('last_updated'))
     ratio = circulating/cap_supply if circulating and cap_supply and not row.get('infinite_supply') else None
     result, reason = 'unknown','cmc_invalid_or_stale_supply_or_marketcap'
-    if ts is not None and -120<=when-ts<=86400 and cap and ratio is not None and ratio<=1:
-        result, reason = ('pass','fundamentals_pass') if cap>10_000_000 and ratio>=Decimal('.80') else ('fail','marketcap_or_supply_below_threshold')
+    fresh = ts is not None and -120 <= when-ts <= 86400
+    cap_check = ('pass' if cap > 10_000_000 else 'fail') if fresh and cap is not None else 'unknown'
+    supply_check = ('pass' if ratio >= MIN_FLOAT else 'fail') if fresh and ratio is not None and ratio <= 1 else 'unknown'
+    if 'fail' in (cap_check, supply_check):
+        result, reason = 'fail', 'marketcap_or_supply_below_threshold'
+    elif cap_check == supply_check == 'pass':
+        result, reason = 'pass', 'fundamentals_pass'
     return dict(cmc_id=row['id'], name=row.get('name'), identity='pinned' if pinned is not None else 'symbol_only',
                 market_cap=cap, circulating_supply=circulating, max_supply=cap_supply, circulating_ratio=ratio,
-                observed_at=ts, result=result, reason=reason)
+                observed_at=ts, result=result, reason=reason, cap_check=cap_check, supply_check=supply_check)
 
 
 def trends(bars, cutoff):
@@ -387,11 +393,85 @@ def collect(publication, need_history, ids, output):
     return read(output/'evidence.json')
 
 
+
+def universe_markets(spot, futures):
+    out = {}
+    for kind, data in (('spot', spot), ('usd_m', futures)):
+        if not isinstance(data.get('symbols'), list) or not data['symbols']:
+            raise ValueError(f'{kind}: invalid exchangeInfo')
+        for s in data['symbols']:
+            symbol, base = s.get('symbol'), s.get('baseAsset')
+            if s.get('status') != 'TRADING' or s.get('quoteAsset') != 'USDT':
+                continue
+            if (kind == 'spot' and s.get('isSpotTradingAllowed') is False
+                    or kind == 'usd_m' and s.get('contractType') != 'PERPETUAL'):
+                continue
+            if not isinstance(symbol, str) or not isinstance(base, str) or not re.fullmatch(r'[\w$]+USDT', symbol, re.I):
+                continue
+            item = out.setdefault(symbol.upper(), {'symbol': symbol, 'base': base, 'markets': []})
+            if item['base'].upper() != base.upper():
+                raise ValueError(f'Inconsistent base asset for {symbol}')
+            item['markets'].append(kind)
+    return out
+
+
+def universe_report(e, reference):
+    market = universe_markets(e['spot'], e['futures'])
+    indexed = {}
+    for row in e['cmc']['data']:
+        if isinstance(row, dict) and isinstance(row.get('symbol'), str):
+            indexed.setdefault(row['symbol'].upper(), []).append(row)
+    rows = []
+    for _, item in sorted(market.items()):
+        s, base = item['symbol'], item['base'].upper()
+        candidates = [dict(r, symbol=base) for r in indexed.get(base, [])]
+        result = cmc_fundamentals({'data': candidates}, base, e['pinned_cmc_ids'].get(s), e['cutoff'])
+        if not candidates:
+            result['reason'] = 'no_symbol_in_cmc_catalog'
+        elif result.get('identity') == 'symbol_only':
+            result['identity'] = 'symbol_only_within_cmc_catalog'
+        rows.append(dict(item, **result))
+    def keys(values):
+        return {v.upper(): v for v in values}
+    found = keys(r['symbol'] for r in rows if r['result'] == 'pass')
+    ref = keys(reference)
+    mapped = {r['symbol'].upper(): r for r in rows}
+    overlap, only_ref, only_new = ref.keys() & found.keys(), ref.keys() - found.keys(), found.keys() - ref.keys()
+    from collections import Counter
+    causes = Counter((mapped[k]['reason'] if k in mapped else 'no_trading_usdt_market') for k in only_ref)
+    return dict(mode='fundamentals_universe', cutoff=e['cutoff'], rules={'cap_usd_exclusive':10000000,'circulating_min_inclusive':str(MIN_FLOAT)},
+                counts=dict(Counter(r['result'] for r in rows)),
+                source_errors=e.get('errors',{}), candidate_count=len(market),
+                catalog_scope=e.get('catalog_scope'), cmc_rows=len(e['cmc']['data']),
+                comparison=dict(reference_size=len(ref), matches=len(overlap),
+                    jaccard=len(overlap)/len(ref.keys()|found.keys()) if (ref or found) else None,
+                    only_reference=[ref[k] for k in sorted(only_ref)],
+                    only_proposed=[found[k] for k in sorted(only_new)], missing_by_reason=dict(causes)),
+                proposed=list(found.values()), rows=rows)
+
+
+def collect_universe(ids):
+    spot = fetch('https://api.binance.com/api/v3/exchangeInfo', binance=True)
+    futures = fetch(BIN+'exchangeInfo', binance=True)
+    universe_markets(spot,futures)
+    limit = 5000
+    cmc = fetch(CMC.replace('quotes/','listings/')+'?'+urlencode({
+        'start':1,'limit':limit,'market_cap_min':10000000,'convert':'USD'}))
+    if (not isinstance(cmc.get('data'), list) or not cmc['data']
+            or len(cmc['data']) >= limit or str(cmc.get('status',{}).get('error_code')) != '0'):
+        raise ValueError('CoinMarketCap catalog returned no data or may be truncated')
+    return dict(spot=spot,futures=futures,cmc=cmc,pinned_cmc_ids=ids,cutoff=time.time(),errors={},
+                catalog_scope='CMC keyless listings/latest, cap at least USD 10M')
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     mode=parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--universe', action='store_true', help='Compare fresh Binance/CMC universe in shadow mode')
+    mode.add_argument('--universe-replay', type=Path, help='Replay universe evidence offline')
     mode.add_argument('--publication',help='Pinned scanner publication ID')
     mode.add_argument('--replay',type=Path,help='Replay previously saved evidence.json without network')
+    parser.add_argument('--reference', type=Path, help='Ticker list for comparison, never used to generate candidates')
     parser.add_argument('--cmc-ids',type=Path,help='Optional independently verified mapping of ticker to CMC ID')
     parser.add_argument('--with-history',action='store_true',help='Add 30-day daily-candle diagnostics')
     args=parser.parse_args()
@@ -399,6 +479,25 @@ def main():
     output=OUT/datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')
     if not output.resolve().is_relative_to((ROOT/'reports').resolve()):
         raise ValueError('Invalid shadow output location')
+    if args.universe or args.universe_replay:
+        if not args.reference:
+            parser.error('--reference is required for universe comparison')
+        ref_bytes = args.reference.read_bytes()
+        reference = ref_bytes.decode('utf-8-sig').split()
+        if not reference or any(not re.fullmatch(r'[\w$]+USDT', v, re.I) for v in reference):
+            parser.error('reference must contain one USDT ticker per line')
+        data = read(args.universe_replay) if args.universe_replay else collect_universe(ids)
+        report = universe_report(data, reference)
+        output.mkdir(parents=True)
+        evidence = output/'universe_evidence.json'
+        dump(evidence,data)
+        report['evidence_sha256'] = hashlib.sha256(evidence.read_bytes()).hexdigest()
+        report['reference_sha256'] = hashlib.sha256(ref_bytes).hexdigest()
+        report['script_sha256'] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        (output/'tickerspool.fundamentals.proposed.txt').write_text(''.join(v+'\n' for v in report['proposed']), encoding='utf-8')
+        dump(output/'report.json',report)
+        print(json.dumps({'report':str(output/'report.json'), 'counts':report['counts'], 'candidate_count':report['candidate_count'], 'comparison':{k:v for k,v in report['comparison'].items() if not isinstance(v,list)}},ensure_ascii=False))
+        return
     output.mkdir(parents=True)
     e=read(args.replay) if args.replay else collect(args.publication,args.with_history,ids,output)
     report=build(e)

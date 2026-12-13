@@ -1,5 +1,11 @@
 CHANGELOG — Prosperous BOT Futures Portfolio
 
+## 2026-12-13 - Shadow whitelist universe
+
+- Added shadow-only `build_tickerspool.py --universe --reference ...` with CMC market cap > USD 10M and circulating / fixed max supply 70–100%, and read-only Binance Spot / USD-M USDT market check. Reference is not an input to candidate generation.
+- 13 Dec at 17:55 UTC: 706 markets by symbol, 135 provisional CMC passes; 104 matched the 231-symbol reference. 100 missing-reference symbols had no CMC max supply. The threshold was not relaxed to match the count.
+- One scheduled 21-symbol pilot remains separate. No changes to daily_universe, tickers.txt, tickerspool.txt or config. Evidence: `reports/tickerspool_shadow/20261213T175554_276997Z/report.json`.
+
 ## 2026-12-13 — Simulated REAL: сверка BIGTIMEUSDT и переход на POWERUSDT
 
 - BIGTIME, 2 107 общих закрытых минутных баров (11.12 22:52 → 13.12 09:58 UTC): бэктест и Simulated REAL дали по два входных исполнения LONG/SHORT и 0 последующих. Пороги не достигнуты; это совпадение последовательности, не строгий финансовый паритет. Отдельно: 293 записи stale quote, 177 ошибок часов.

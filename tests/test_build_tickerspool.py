@@ -40,10 +40,21 @@ class Tests(unittest.TestCase):
 
     def test_supply_boundaries_and_stale(self):
         for row, expected in ((token(),'pass'),(token(cap=10_000_000),'fail'),
-                              (token(supply=79.99),'fail'),(token(supply=100),'pass'),
+                              (token(supply=69.99),'fail'),(token(supply=70),'pass'),(token(supply=100),'pass'),
+                               (token(maximum=None,cap=9_000_000),'fail'),
                               (token(supply=110),'unknown'),(token(maximum=None),'unknown'),
                               (token(ts='2026-12-10T00:00:00Z'),'unknown')):
             self.assertEqual(b.cmc_fundamentals({'data':[row]},'EX',11,NOW)['result'],expected)
+
+    def test_universe_reference_is_only_for_comparison(self):
+        def row(symbol, base, **kw):
+            return dict(symbol=symbol,baseAsset=base,status='TRADING',quoteAsset='USDT',**kw)
+        e = dict(spot={'symbols':[row('EXUSDT','EX')]},futures={'symbols':[row('OTHERUSDT','OTHER',contractType='PERPETUAL'),row('NEXTUSDT','NEXT',contractType='CURRENT_QUARTER')]},
+                 cmc={'data':[token(supply=70)]},pinned_cmc_ids={},cutoff=NOW)
+        r=b.universe_report(e,['NEXTUSDT','OTHERUSDT'])
+        self.assertEqual(r['proposed'],['EXUSDT'])
+        self.assertEqual(r['comparison']['matches'],0)
+        self.assertEqual(r['comparison']['missing_by_reason']['no_trading_usdt_market'],1)
 
     def test_identity_conflict_requires_pin(self):
         p={'data':[token(1),token(2)]}
