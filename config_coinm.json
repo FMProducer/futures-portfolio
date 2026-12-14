@@ -1,0 +1,137 @@
+{
+  "market": "BINANCE_COIN_M",
+  "base_ticker": "BTCUSD_PERP",
+  "coin_m": {
+    "weights_status": "Offline test baseline: 50% VIRTUAL, 16 2/3% LONG, 33 1/3% SHORT",
+    "external_margin_note": "Use per-contract external_margin_coin if set. Otherwise convert the USD equivalent at first-bar close exactly once; VIRTUAL is excluded from futures collateral.",
+    "initial_capital_usd_equivalent": 1000,
+    "external_margin_usd_equivalent": 250000,
+    "contracts": {
+      "BTCUSD_PERP": {
+        "margin_asset": "BTC",
+        "contract_size_usd": 100,
+        "price_tick": "0.1",
+        "initial_capital_coin": null,
+        "external_margin_coin": null
+      },
+      "ETHUSD_PERP": {
+        "margin_asset": "ETH",
+        "contract_size_usd": 10,
+        "price_tick": "0.01",
+        "initial_capital_coin": null,
+        "external_margin_coin": null
+      },
+      "SOLUSD_PERP": {
+        "margin_asset": "SOL",
+        "contract_size_usd": 10,
+        "price_tick": "0.01",
+        "initial_capital_coin": null,
+        "external_margin_coin": null
+      },
+      "ADAUSD_PERP": {
+        "margin_asset": "ADA",
+        "contract_size_usd": 10,
+        "price_tick": "0.00010",
+        "initial_capital_coin": null,
+        "external_margin_coin": null
+      },
+      "BNBUSD_PERP": {
+        "margin_asset": "BNB",
+        "contract_size_usd": 10,
+        "price_tick": "0.010",
+        "initial_capital_coin": null,
+        "external_margin_coin": null
+      },
+      "DOGEUSD_PERP": {
+        "margin_asset": "DOGE",
+        "contract_size_usd": 10,
+        "price_tick": "0.000010",
+        "initial_capital_coin": null,
+        "external_margin_coin": null
+      },
+      "LINKUSD_PERP": {
+        "margin_asset": "LINK",
+        "contract_size_usd": 10,
+        "price_tick": "0.001",
+        "initial_capital_coin": null,
+        "external_margin_coin": null
+      },
+      "LTCUSD_PERP": {
+        "margin_asset": "LTC",
+        "contract_size_usd": 10,
+        "price_tick": "0.01",
+        "initial_capital_coin": null,
+        "external_margin_coin": null
+      },
+      "UNIUSD_PERP": {
+        "margin_asset": "UNI",
+        "contract_size_usd": 10,
+        "price_tick": "0.001",
+        "initial_capital_coin": null,
+        "external_margin_coin": null
+      },
+      "XRPUSD_PERP": {
+        "margin_asset": "XRP",
+        "contract_size_usd": 10,
+        "price_tick": "0.0001",
+        "initial_capital_coin": null,
+        "external_margin_coin": null
+      }
+    }
+  },
+  "funding_model": "disabled",
+  "backtest_days": 365,
+  "max_drawdown_limit": 100,
+  "max_drawdown_cooldown_days": 365,
+  "equity_trailing_stop_reinvest": false,
+  "equity_trailing_stop_pct": 0.5,
+  "equity_trailing_stop_activation_pct": 5,
+  "equity_trailing_stop_timeout_sec": 31.18,
+  "toxic_cooldown_days": 0.0831,
+  "rebalance_share_trail_distance": 0.0342,
+  "portfolios": [
+    {
+      "name": "SyntheticMarketNeutral",
+      "paper_account_free_margin": "250629.221244406683527",
+      "paper_min_free_margin_pct": 15,
+      "margin_ratio_warning": 3,
+      "margin_ratio_critical": 1.5,
+      "liquidation_distance_warn_pct": 40,
+      "liquidation_distance_crit_pct": 25,
+      "post_factum_liquidation_check": true,
+      "siphoning_threshold_pct": 2.92125,
+      "targets": {
+        "BASE_LONG": {
+          "share": 0.14,
+          "leverage": 5
+        },
+        "BASE_SHORT": {
+          "share": 0.26,
+          "leverage": 5
+        },
+        "VIRTUAL": {
+          "share": 0.60,
+          "leverage": 1
+        }
+      },
+      "trend_add_block": {
+        "pct": 0.026,
+        "window_bars": 55.1
+      },
+      "safety_guards": {
+        "max_spread_pct": 0.15,
+        "max_price_velocity_pct": 1.65,
+        "velocity_window_sec": 39.8,
+        "trend_min_move_pct": 0.347,
+        "trend_eff_threshold": 0.609,
+        "net_move_block_pct": 2.14,
+        "net_move_window_sec": 72,
+        "trend_lookback_bars": 27
+      },
+      "fuse_enabled": true,
+      "rebalance_threshold_surplus": 0.0452,
+      "rebalance_threshold_deficit": 0.0412,
+      "ticker_thresholds": {}
+    }
+  ]
+}
