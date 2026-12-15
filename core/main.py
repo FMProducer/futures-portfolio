@@ -1055,6 +1055,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
     velocity_window = velocity_cfg.get("velocity_window_sec", 60)
     price_history = deque() # Будет хранить (timestamp, price)
     last_io_save = time.time()
+    state.setdefault("cash_block_attempts", {})
 
     # Sanitize ATH on clean start (when supervisor has explicitly cleared the TS flag)
     if not state.get("trailing_stop_triggered", False):
@@ -1900,6 +1901,9 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                     continue
 
                                 # Расчет средней цены входа (только при увеличении позиции)
+                                if not reduce_only and state["cash_block_attempts"].pop(f"BASE_{pos_side}", None):
+                                    logger.info(f"{pos_side} CASH blocker cleared: increase filled")
+
                                 if not reduce_only and (old_qty + qty) > 0:
                                     dec_price = Decimal(str(res.get("price", price)))
                                     new_entry = (old_qty * old_entry + qty * dec_price) / (old_qty + qty)
@@ -1963,6 +1967,15 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                 # asyncio.create_task(notifier.send_message(f"<b>{trade_log}</b>"))
                             else:
                                 request = fused_actions[result_index] if result_index < len(fused_actions) else {}
+                                leg_key = request.get("key")
+                                if status == "SKIPPED" and res.get("message") == "Insufficient confirmed CASH" and leg_key:
+                                    attempts = state["cash_block_attempts"].setdefault(leg_key, [])
+                                    stamp = int(time.time())
+                                    if attempts and attempts[-1] >= state.get("started_at", 0):
+                                        if stamp != attempts[-1]:
+                                            attempts[:] = (attempts + [stamp])[-2:]
+                                        continue
+                                    attempts[:] = [stamp]
                                 details = ""
                                 if "approved_usdt" in res:
                                     details = (f" (CASH={Decimal(res['cash_budget']):.4g}; "

@@ -160,20 +160,26 @@ class StatusAggregator:
                     start = float(state["started_at"])
                     cycles = int(state["rebalance_cycles"])
                     boundary = max(start, float(state.get("last_rebalance_completed_at") or 0))
-                    logfile = self.root / "core/logs" / f"paper_{ticker}.log"
-                    if cash_attempts(tail(logfile), boundary, now) < 2:
+                    if "cash_block_attempts" in state:
+                        recent = {stamp for stamps in state["cash_block_attempts"].values() for stamp in stamps
+                                  if max(boundary, now - 300) <= stamp <= now + 1}
+                        count = len(recent)
+                    else:
+                        logfile = self.root / "core/logs" / f"paper_{ticker}.log"
+                        count = cash_attempts(tail(logfile), boundary, now)
+                    if count < 2:
                         continue
                     # Re-read identity after reading logs to avoid alerting on an obsolete cycle.
                     current = json.loads((self.root / "core" / f"paper_state_{ticker}.json").read_text(encoding="utf-8"))
                     if any(current.get(k) != state.get(k) for k in (
-                        "started_at", "rebalance_cycles", "last_rebalance_completed_at"
+                        "started_at", "rebalance_cycles", "last_rebalance_completed_at", "cash_block_attempts"
                     )):
                         continue
                     self.publish(db, f"cash:{ticker}:{start}:{cycles}", now,
                                  f"⚠️ <b>{html.escape(ticker)} · PAPER</b>: "
                                  f"ребаланс #{cycles + 1} повторно пропущен. "
                                  "Недостаточно подтверждённых средств CASH.")
-                except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+                except (OSError, sqlite3.Error, AttributeError, KeyError, TypeError, ValueError) as exc:
                     logger.warning("PAPER blocker check failed for %s: %s", ticker, type(exc).__name__)
         return summary
 

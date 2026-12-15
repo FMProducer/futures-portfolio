@@ -10,7 +10,11 @@ import time
 
 from supervisor.aggregator import StatusAggregator, OBS, QUEUE
 
-def test_paper_telegram_policy():
+import pytest
+
+
+@pytest.mark.parametrize("state_counter", [False, True])
+def test_paper_telegram_policy(state_counter):
     source=ast.parse((Path(__file__).resolve().parents[1] / "monitoring/telegram_sender.py").read_text(encoding="utf-8"))
     fn=next(n for n in source.body if isinstance(n,ast.FunctionDef) and n.name=="is_rebalance_start")
     ns={"re":re}
@@ -32,8 +36,11 @@ def test_paper_telegram_policy():
         cfg.write_text('{"telegram_enabled": false, "telegram_summary_interval_min": 60}')
         state=root/"core/paper_state_UAIUSDT.json"
         log=root/"core/logs/paper_UAIUSDT.log"
-        def setstate(t, cycles=1, start=now-100):
-            state.write_text(json.dumps(dict(base_ticker="UAIUSDT",started_at=start,last_update=t,rebalance_cycles=cycles)))
+        def setstate(t, cycles=1, start=now-100, attempts=()):
+            row = dict(base_ticker="UAIUSDT",started_at=start,last_update=t,rebalance_cycles=cycles)
+            if state_counter:
+                row["cash_block_attempts"] = {"BASE_SHORT": list(attempts)}
+            state.write_text(json.dumps(row))
         def logline(t):
             d=datetime.fromtimestamp(t)
             return f"{d:%Y-%m-%d %H:%M:%S},123 WARNING: ❌ SHORT BASE_SHORT execution status: SKIPPED. Message: Insufficient confirmed CASH\n"
@@ -52,7 +59,11 @@ def test_paper_telegram_policy():
         observe(now)
         assert agg.tick(now) and len(messages())==1
         assert "8,280.00" in messages()[0] and "1/1" in messages()[0]
-        log.write_text(logline(now-25)+logline(now-2),encoding="utf-8")
+        if state_counter:
+            setstate(now, attempts=(now-25, now-2))
+            log.write_text(logline(now-25), encoding="utf-8")
+        else:
+            log.write_text(logline(now-25)+logline(now-2),encoding="utf-8")
         assert not agg.tick(now) and len(messages())==2 and any("ребаланс #2" in m for m in messages())
         assert not StatusAggregator(root).tick(now+1) and len(messages())==2
         setstate(now+2,2)
