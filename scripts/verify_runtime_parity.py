@@ -92,6 +92,7 @@ def isolated_reserve_store(config, memory=False, directory=None):
                 if key in saved['portfolios'][0]:
                     config['portfolios'][0][key] = saved['portfolios'][0][key]
             config['siphoning_credits'] = saved.get('siphoning_credits', {})
+            config['paper_safe_credits'] = saved.get('paper_safe_credits', {})
             return True
 
         with ExitStack() as stack:
@@ -123,6 +124,7 @@ async def replay(config_path, feather, count, memory_reserve_store=False, native
     if not ticker.isascii() or not ticker.isalnum() or ticker != ticker.upper() or not ticker.endswith('USDT'):
         raise ValueError('Replay history filename must identify a USDT ticker')
     config.update(base_ticker=ticker, paper_mode=True)
+    initial_safe_receipts = set(config.get('paper_safe_credits', {}))
     frame = pd.read_feather(feather).iloc[:count]
     prices = frame.close.to_numpy()
     stamps = pd.to_datetime(frame.time, utc=True).dt.as_unit('ms').astype('int64').to_numpy()
@@ -157,12 +159,12 @@ async def replay(config_path, feather, count, memory_reserve_store=False, native
     trace = []
     sessions = []
     session_start = [0]
-    # SAFE already credited to the external account margin by a verified earlier session, and
+    # SAFE already credited by a verified earlier session, and
     # the amount waiting for the clean restart of the session that just closed.
     credited_safe, pending_safe = [D(0)], [D(0)]
 
     def reported_tpv():
-        """Account wealth: the live bot book plus SAFE held in the external account margin.
+        """Account wealth: the live bot book plus separately held SAFE.
 
         The session's own ``siphoning_reserve`` is already inside ``last_tpv`` until the restart
         clears it, so the credited SAFE is only added after that reset and never counted twice.
@@ -307,9 +309,7 @@ async def replay(config_path, feather, count, memory_reserve_store=False, native
                 break
             state, wallet = docs[strategy], docs[wallet_path]
             assert state.get('paper_close_complete') and all(q == 0 for q in wallet['positions'].values())
-            # supervisor work: SAFE is credited to the external margin once the terminal close is
-            # verified flat (supervisor/swarm_manager.py siphon signal handler); the clean restart
-            # then clears the session reserve, so the credited amount leaves the bot book exactly once.
+            # Mirror the supervisor's flat-only SAFE credit; restart removes it from the bot book.
             if state.get('stop_reason') == 'siphon':
                 assert state.get('trailing_stop_triggered') and not state.get('startup_blocked')
                 assert not state.get('rebalance_inflight') and not (state.get('funding_halt') or {}).get('active')
@@ -351,6 +351,8 @@ async def replay(config_path, feather, count, memory_reserve_store=False, native
                 reserve_store_adapter='sqlite_memory' if memory_reserve_store else 'sqlite_disk',
                 min_cash=str(minimum_cash[0]), min_virtual=str(minimum_virtual[0]),
                 funding_reserve=config['portfolios'][0].get('paper_account_free_margin', 0),
+                safe_credited=str(sum((D(str(amount)) for key, amount in config.get('paper_safe_credits', {}).items()
+                                       if key not in initial_safe_receipts and key.startswith(f'paper:{ticker}:')), D(0))),
                 funding_events=len(archived_funding), _funding=list(archived_funding.values()), _trace=trace,
                 _sessions=sessions, final_state=docs[strategy], final_wallet=docs[wallet_path],
                 funding_rate_observations=funding_rates.observations if funding_rates else [],

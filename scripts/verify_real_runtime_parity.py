@@ -204,6 +204,7 @@ async def replay(config_path, feather, count, archive_applied=False, memory_rese
     assert config.get('funding_model') in ('legacy_constant', 'disabled', 'signed_actual')
     assert (config.get('funding_model') == 'signed_actual') == (funding_rates is not None)
     config.update(base_ticker=ticker, paper_mode=False, max_bots=9, paper_mode_bots=8, telegram_enabled=False)
+    initial_siphon_receipts = set(config.get('siphoning_credits', {}))
     frame = pd.read_feather(feather).iloc[:count]
     prices = frame.close.to_numpy()
     stamps = pd.to_datetime(frame.time, utc=True).dt.as_unit('ms').astype('int64').to_numpy()
@@ -415,6 +416,8 @@ async def replay(config_path, feather, count, archive_applied=False, memory_rese
             cash_guard_block_messages=runtime_logger.cash_blocks,
             min_cash=str(minimum_cash[0]), min_virtual=str(minimum_virtual[0]),
             funding_reserve=config['portfolios'][0]['cash_reserve_usdt'],
+            safe_credited=str(sum((D(str(amount)) for key, amount in config.get('siphoning_credits', {}).items()
+                                   if key not in initial_siphon_receipts and key.startswith(f'real:{ticker}:')), D(0))),
             final_tpv=float(curve[-1]), profit_pct=float((curve[-1]/capital-1)*100),
             max_dd_pct=float(np.max((peak-curve)/peak)*100), positions=docs[wallet_path]['positions'],
             config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest(),

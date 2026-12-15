@@ -31,7 +31,7 @@ def save_result(directory, mode, result):
 
 def compare(directory, info):
     failures, curves, fills, modes = [], {}, {}, {}
-    capital, reserve = D(str(info['initial_capital'])), D(str(info['reserve']))
+    capital = D(str(info['initial_capital']))
     for mode in ('backtest','paper','real'):
         path = directory/f'{mode}.json'
         if not path.exists():
@@ -42,6 +42,7 @@ def compare(directory, info):
             curve = result['equity_curve']
             trades = [row for row in result['fills'] if row['leg'] in ('BASE_LONG','BASE_SHORT')]
             fees, paid, final_reserve = result['commission_paid'], result['funding_paid'], result['cash_reserve_usdt']
+            safe = sum((D(str(row['amount'])) for row in result['siphoning_log']), D(0))
             cycles, stops = result['cycles'], result['trailing_stops']
             if result['status'] != 'completed': failures.append(f'backtest status: {result["status"]}')
             positions = result['open_positions']
@@ -50,6 +51,7 @@ def compare(directory, info):
             trades = json.loads((directory/f'{mode}_fills.json').read_text())
             fees = sum(float(row['commission']) for row in trades)
             paid, final_reserve = result['funding'], float(result['funding_reserve'])
+            safe = D(result['safe_credited'])
             cycles, stops = result['cycles'], result['stops']
             positions = {leg.lower():result['positions'].get(f'{info["ticker"]}_{leg}',0) for leg in ('LONG','SHORT')}
             if D(result['min_cash']) < 0 or D(result['min_virtual']) < 0:
@@ -61,7 +63,11 @@ def compare(directory, info):
             max_dd_pct=float(np.max((np.maximum(np.maximum.accumulate(curve),float(capital))-curve)/
                                    np.maximum(np.maximum.accumulate(curve),float(capital)))*100),
             final_tpv=curve[-1], minimum_tpv=min(curve), commission=fees, funding_paid=paid,
-            reserve_end=final_reserve, cycles=cycles,stops=stops,market_fills=len(trades),positions=positions)
+            reserve_end=final_reserve, safe_credited=str(safe),
+            reserve_ex_siphon=str(D(str(final_reserve)) - (safe if mode != 'paper' else D(0))),
+            cycles=cycles,stops=stops,market_fills=len(trades),positions=positions)
+        if not safe.is_finite() or safe < 0 or not np.isfinite(final_reserve):
+            failures.append(f'{mode}: invalid reserve or SAFE')
     errors = {}
     if len(modes)==3:
         reference = modes['backtest']
@@ -75,8 +81,13 @@ def compare(directory, info):
                     failures.append(f'{mode}: first equity mismatch at bar {first}, maximum error {error}')
             for key in ('cycles','stops','market_fills','positions'):
                 if modes[mode][key] != reference[key]: failures.append(f'{mode}: {key} mismatch')
-            for key in ('commission','funding_paid','reserve_end'):
+            for key in ('commission','funding_paid'):
                 if abs(modes[mode][key]-reference[key])>=1e-8: failures.append(f'{mode}: {key} mismatch')
+            # PAPER SAFE is not margin; BACKTEST and simulated REAL include those credits in their reserve.
+            for key in ('safe_credited', 'reserve_ex_siphon'):
+                actual, expected = D(modes[mode][key]), D(reference[key])
+                if actual.is_finite() and expected.is_finite() and abs(actual - expected) >= D('1e-8'):
+                    failures.append(f'{mode}: {key} mismatch')
             if len(fills[mode]) == len(fills['backtest']):
                 for index,(a,b) in enumerate(zip(fills['backtest'],fills[mode])):
                     leg = b['type'] if mode=='paper' else b['symbol'].split('_')[-1]

@@ -179,7 +179,8 @@ def test_verify_agt_rebased_drawdown_exposes_its_cli(tmp_path):
 
 def _write_parity_case(directory, *, bars=3, paper_missing=False, negative_cash=False,
                        short_curve=False, mismatched_curve=False, mismatched_fill=False,
-                       funding_mismatch=False, session_mismatch=False):
+                       funding_mismatch=False, session_mismatch=False, safe="0",
+                       paper_safe=None, paper_reserve=None, real_safe=None):
     directory.mkdir(parents=True, exist_ok=True)
     info = dict(ticker="ZECUSDT", mode="historical", initial_capital=1000, reserve=5000, bars=bars)
     (directory / "case.json").write_text(json.dumps(info), encoding="utf-8")
@@ -187,7 +188,8 @@ def _write_parity_case(directory, *, bars=3, paper_missing=False, negative_cash=
               fills=[dict(leg="BASE_LONG", bar=0, side="BUY", qty="1", price="100",
                           commission="0.04", realized_pnl="0.5")],
               events=[dict(kind="cooldown_start", bar=1), dict(kind="cooldown_end", bar=2)],
-              commission_paid=0.04, funding_paid=-1.5, cash_reserve_usdt=4998.5,
+              commission_paid=0.04, funding_paid=-1.5, cash_reserve_usdt=float(D("4998.5") + D(safe)),
+              siphoning_log=[dict(amount=safe)] if D(safe) else [],
               cycles=2, trailing_stops=1, open_positions={"long": 1.0, "short": 0.0})
     (directory / "backtest.json").write_text(json.dumps(bt), encoding="utf-8")
     curve = [1000.0, 1010.0, 1005.0]
@@ -204,7 +206,9 @@ def _write_parity_case(directory, *, bars=3, paper_missing=False, negative_cash=
             fills[0]["qty"] = "2"
         (directory / f"{mode}_curve.json").write_text(json.dumps(curve), encoding="utf-8")
         (directory / f"{mode}_fills.json").write_text(json.dumps(fills), encoding="utf-8")
-        value = dict(funding=-1.5, funding_reserve="4998.5", cycles=2, stops=1,
+        safe_amount = (paper_safe if mode == "paper" else real_safe)
+        margin = (paper_reserve or "4998.5") if mode == "paper" else str(D("4998.5") + D(safe))
+        value = dict(funding=-1.5, funding_reserve=margin, safe_credited=safe_amount or safe, cycles=2, stops=1,
                      min_cash="-1" if negative_cash else "0", min_virtual="0",
                      positions={f"ZECUSDT_LONG": 1.0, f"ZECUSDT_SHORT": 0.0})
         (directory / f"{mode}.json").write_text(json.dumps(value), encoding="utf-8")
@@ -253,6 +257,22 @@ def test_run_parity_case_compare_reports_each_failure(tmp_path, scenario, match)
     result = mod.compare(directory, info)
     assert result["status"] == "FAIL"
     assert any(match in failure for failure in result["failures"]), result["failures"]
+
+
+@pytest.mark.parametrize("changes,failures", [
+    ({}, []),
+    ({"paper_safe": "19", "paper_reserve": "4999.5"},
+     ["paper: safe_credited mismatch", "paper: reserve_ex_siphon mismatch"]),
+    ({"real_safe": "19"}, ["real: safe_credited mismatch", "real: reserve_ex_siphon mismatch"]),
+])
+def test_run_parity_case_compares_safe_and_margin_independently(tmp_path, changes, failures):
+    info = _write_parity_case(tmp_path, safe="20", **changes)
+    mod = _load("run_parity_case", ROOT / "scripts" / "run_parity_case.py")
+    result = mod.compare(tmp_path, info)
+    assert result["failures"] == failures
+    assert result["modes"]["backtest"]["reserve_end"] == 5018.5
+    assert result["modes"]["paper"]["reserve_end"] == float(changes.get("paper_reserve", "4998.5"))
+    assert result["modes"]["backtest"]["reserve_ex_siphon"] == "4998.5"
 
 
 def test_run_parity_case_preserves_an_existing_run(tmp_path):
