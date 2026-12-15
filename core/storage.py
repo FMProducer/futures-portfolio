@@ -52,7 +52,20 @@ def merge_funding_receipts(data, latest):
     """Preserve reserve settlements when a config writer holds an older snapshot."""
     merged = deepcopy(data)
     credits = merged.get("siphoning_credits", {})
-    for identity, amount in latest.get("siphoning_credits", {}).items():
+    latest_credits = latest.get("siphoning_credits", {})
+    paper_credits = merged.get("paper_safe_credits", {})
+    for identity, amount in latest.get("paper_safe_credits", {}).items():
+        value = Decimal(str(amount))
+        if (not identity.startswith("paper:") or identity in credits or identity in latest_credits
+                or not value.is_finite() or value <= 0):
+            raise ValueError("Invalid PAPER SAFE credit receipt")
+        if identity in paper_credits and Decimal(str(paper_credits[identity])) != value:
+            raise ValueError("PAPER SAFE credit receipt changed")
+        paper_credits[identity] = amount
+        merged["paper_safe_credits"] = paper_credits
+    for identity, amount in latest_credits.items():
+        if identity in paper_credits:
+            raise ValueError("Duplicate legacy and PAPER SAFE credit receipt")
         if identity in credits:
             if Decimal(str(credits[identity])) != Decimal(str(amount)):
                 raise ValueError("Siphon credit receipt changed")
@@ -140,7 +153,7 @@ def safe_save_json_sync(path: str, data: Dict[str, Any]) -> None:
             if os.path.exists(path):
                 with open(path, encoding="utf-8") as handle:
                     latest = json.load(handle)
-                if latest.get("funding_reserve_receipts") or "funding_reserve_totals" in latest or latest.get("siphoning_credits") or latest.get("emergency_margin_receipts"):
+                if latest.get("funding_reserve_receipts") or "funding_reserve_totals" in latest or latest.get("siphoning_credits") or latest.get("paper_safe_credits") or latest.get("emergency_margin_receipts"):
                     data = merge_funding_receipts(data, latest)
             _atomic_save_json(path, data)
     else:

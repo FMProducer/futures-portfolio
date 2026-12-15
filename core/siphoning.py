@@ -52,12 +52,20 @@ def credit_reserve(config, mode, ticker, state):
         raise ValueError("Invalid siphon credit amount or session")
     identity = f"{mode}:{ticker}:{state['started_at']}:{state['rebalance_cycles']}"
     credits = config.get("siphoning_credits", {})
+    paper_credits = config.get("paper_safe_credits", {})
+    if identity in credits and identity in paper_credits:
+        raise ValueError("Duplicate legacy and PAPER SAFE credit receipt")
+    if mode == "paper" and identity in paper_credits:
+        credits = paper_credits
     if identity in credits:
         if Decimal(str(credits[identity])) != amount:
             raise ValueError("Siphon credit receipt mismatch")
         return False
+    if mode == "paper":
+        config.setdefault("paper_safe_credits", {})[identity] = str(amount)
+        return True
     portfolio = config["portfolios"][0]
-    key = "paper_account_free_margin" if mode == "paper" else "cash_reserve_usdt"
+    key = "cash_reserve_usdt"
     reserve = Decimal(str(portfolio.get(key, 0)))
     if not reserve.is_finite() or reserve < 0:
         raise ValueError("Invalid external margin reserve")

@@ -44,7 +44,7 @@
       "name": "SyntheticMarketNeutral",
       "initial_capital": 1000.0,
       "paper_initial_capital": 1000.0,
-      "paper_account_free_margin": "250690.040916690868144",
+      "paper_account_free_margin": 250000,
       "cash_reserve_usdt": 250000.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
@@ -109,7 +109,9 @@
   "probation_paper": {},
   "probation_real": {},
   "paper_backtest_gate": true,
-  "siphoning_credits": {
+  "siphoning_credits": {},
+  "funding_reserve_receipts": {},
+  "paper_safe_credits": {
     "paper:UAIUSDT:1796517140.8480608:3": "35.879349890886076",
     "paper:BTWUSDT:1796517138.952972:3": "30.725833551520132",
     "paper:EULUSDT:1796517141.869963:3": "30.276276821600074",
@@ -131,6 +133,5 @@
     "paper:POWERUSDT:1797150364.423533:3": "30.562029229454037",
     "paper:TRUTHUSDT:1797241402.1315234:9": "31.357141195394497",
     "paper:EDENUSDT:1797268959.0087638:5": "29.46253108879012"
-  },
-  "funding_reserve_receipts": {}
+  }
 }

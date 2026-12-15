@@ -281,12 +281,15 @@ async def test_supervisor_siphon_uses_toxic_cooldown_without_blacklisting(tmp_pa
     assert config["live_swarm"]==[] and not flag.exists()
     if signal_type=="siphon":
         key="paper_account_free_margin" if mode=="paper" else "cash_reserve_usdt"
-        assert config["portfolios"][0][key]==5300
-        assert saved[0]["portfolios"][0][key]==5300
+        expected = 5000 if mode=="paper" else 5300
+        assert config["portfolios"][0][key]==expected
+        assert saved[0]["portfolios"][0][key]==expected
+        if mode=="paper":
+            assert saved[0]["paper_safe_credits"]=={"paper:TESTUSDT:1:3":"300"}
         flag.touch()
         load.side_effect=document
         await ns["process"]()
-        assert config["portfolios"][0][key]==5300
+        assert config["portfolios"][0][key]==expected
 
 
 @pytest.mark.asyncio
@@ -331,8 +334,9 @@ def test_config_credit_is_exactly_once_and_keeps_trading_capital(mode, key):
     closed=dict(stop_reason="siphon",siphon_amount=300,siphoning_reserve=300,started_at=1,rebalance_cycles=3)
     assert siphoning.credit_reserve(config,mode,"TESTUSDT",closed)
     assert not siphoning.credit_reserve(config,mode,"TESTUSDT",closed)
-    assert config["portfolios"][0][key]==5300 and config["portfolios"][0]["initial_capital"]==1000
-    assert len(config["siphoning_credits"])==1
+    assert config["portfolios"][0][key]==(5000 if mode=="paper" else 5300)
+    assert config["portfolios"][0]["initial_capital"]==1000
+    assert len(config["paper_safe_credits" if mode=="paper" else "siphoning_credits"])==1
     if mode=="real":
         assert siphoning.funded_reserve_change(original,config)
         config["portfolios"][0][key]+=1

@@ -557,7 +557,8 @@ async def start_bot(ticker: str, is_paper: bool = True, config: dict = None):
         raise ValueError(f"Bot launch requires manual reconciliation: {ticker}")
     if config and existing.get("stop_reason") == "siphon":
         credit_id = f"{prefix}:{ticker}:{existing.get('started_at')}:{existing.get('rebalance_cycles')}"
-        if credit_id not in config.get("siphoning_credits", {}):
+        if (credit_id not in config.get("siphoning_credits", {})
+                and not (is_paper and credit_id in config.get("paper_safe_credits", {}))):
             signals_dir = BASE_PATH / "signals"
             signals_dir.mkdir(exist_ok=True)
             (signals_dir / f"siphon_{prefix}_{ticker}.flag").touch()
@@ -604,13 +605,13 @@ async def start_bot(ticker: str, is_paper: bool = True, config: dict = None):
             from core.capital import capital_with_reserve
             required_capital, _ = capital_with_reserve(portfolio, required_capital)
         if restart_capital is not None:
-            required_capital = restart_capital
+            required_capital = max(float(required_capital), restart_capital)
         if float(required_capital) < 5:
             logger.warning(f"BACKTEST restart minimum not met; launch deferred: {ticker}")
             return
-        capital, fresh, identity = reserve(BASE_PATH, ticker, required_capital)
+        capital, fresh, identity = reserve(BASE_PATH, ticker, required_capital, fund_from_safe=True)
         if capital <= 0:
-            logger.warning(f"PAPER cash below configured initial capital; launch deferred: {ticker}")
+            logger.warning(f"PAPER CASH and confirmed SAFE below required capital {required_capital}; launch deferred: {ticker}")
             return
         if fresh or identity is None:
             await reset_bot_state_files(ticker, True, config, capital_override=capital)

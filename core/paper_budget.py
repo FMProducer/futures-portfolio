@@ -113,7 +113,25 @@ def initialize(root, slots, capital, states, closed_result=0):
         db.commit()
 
 
-def reserve(root, ticker, requested):
+def _safe_available(root, db):
+    path = database(root).parents[1] / "config.json"
+    config = json.loads(_read_bytes_with_retry(path)) if path.exists() else {}
+    legacy = config.get("siphoning_credits") or {}
+    credited = Decimal(0)
+    for identity, value in (config.get("paper_safe_credits") or {}).items():
+        value = Decimal(str(value))
+        if (not identity.startswith("paper:") or identity in legacy
+                or not value.is_finite() or value <= 0):
+            raise ValueError("Invalid PAPER SAFE receipt")
+        credited += value
+    spent = sum((amount(v) for (v,) in db.execute(
+        "SELECT amount FROM events WHERE kind='safe_topup'")), Decimal(0))
+    if spent > credited:
+        raise ValueError("PAPER SAFE ledger is underfunded")
+    return credited - spent
+
+
+def reserve(root, ticker, requested, *, fund_from_safe=False):
     with ctx_closing(sqlite3.connect(database(root))) as db:
         db.execute("BEGIN IMMEDIATE")
         old = db.execute("SELECT capital,released,session FROM allocations WHERE ticker=?", (ticker,)).fetchone()
@@ -122,10 +140,13 @@ def reserve(root, ticker, requested):
             return float(old[0]), False, old[2]
         cash = amount(db.execute("SELECT cash FROM account").fetchone()[0])
         capital = amount(requested)
-        if capital <= 0 or cash < capital:
+        shortfall = max(Decimal(0), capital - cash)
+        if capital <= 0 or (shortfall and (not fund_from_safe or _safe_available(root, db) < shortfall)):
             db.rollback()
             return 0, True, None
-        db.execute("UPDATE account SET cash=?", (str(cash-capital),))
+        if shortfall:
+            db.execute("INSERT INTO events VALUES(?,?,?,?)", (time.time(), ticker, "safe_topup", str(shortfall)))
+        db.execute("UPDATE account SET cash=?", (str(cash+shortfall-capital),))
         db.execute("INSERT OR REPLACE INTO allocations VALUES(?,?,0,NULL)", (ticker, str(capital)))
         db.execute("INSERT INTO events VALUES(?,?,?,?)", (time.time(), ticker, "reserve", str(capital)))
         db.commit()
@@ -154,8 +175,9 @@ def safe_receipts(root, ticker, state):
     config = json.loads(config_path.read_text(encoding='utf-8'))
     identity = f":{ticker}:{state.get('started_at')}:{state.get('rebalance_cycles', 0)}"
     receipts = []
-    for mode in ("paper", "real"):
-        value = (config.get("siphoning_credits") or {}).get(f"{mode}{identity}")
+    legacy = config.get("siphoning_credits") or {}
+    paper = config.get("paper_safe_credits") or {}
+    for value in (legacy.get(f"paper{identity}"), legacy.get(f"real{identity}"), paper.get(f"paper{identity}")):
         if value is None:
             continue
         credited = amount(value)
