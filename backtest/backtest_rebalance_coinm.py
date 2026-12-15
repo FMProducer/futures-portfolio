@@ -22,7 +22,7 @@ try:
     from core.calculator import select_tick_actions, book_vwap
     from core.funding import FundingJournal, apply_funding_backtest
     from core import share_trail
-    from core import profit_budget, siphoning
+    from core import profit_budget
     from core.capital import drawdown_threshold, funded_virtual_designation, trailing_stop_active, validate_virtual_balance
 except ImportError:
     import sys
@@ -30,7 +30,7 @@ except ImportError:
     from core.calculator import select_tick_actions, book_vwap
     from core.funding import FundingJournal, apply_funding_backtest
     from core import share_trail
-    from core import profit_budget, siphoning
+    from core import profit_budget
     from core.capital import drawdown_threshold, funded_virtual_designation, trailing_stop_active, validate_virtual_balance
 
 # HTF 5m Indicator
@@ -615,6 +615,8 @@ class BacktestState:
     long_entry_price: Decimal = Decimal('0')
     short_entry_price: Decimal = Decimal('0')
     siphoning_reserve: Decimal = Decimal('0')
+    external_safe_coin: Decimal = Decimal('0')
+    external_safe_log: List[Dict[str, Any]] = field(default_factory=list)
     rebalance_preferred_key: Optional[str] = None
     cycles: int = 0
     skipped_expansions_counter: int = 0
@@ -773,6 +775,42 @@ class BacktestState:
         self.virt_debt -= amount
         self.siphoning_reserve += amount
         return amount
+
+
+    def safe_close_value(self, price: Decimal, equity: float, sim) -> float:
+        net = Decimal(str(equity))
+        for face, direction, side in ((self.pos_long, 1, "SELL"), (self.pos_short, -1, "BUY")):
+            if face:
+                fill = coin_fill_price(side, price, sim.slippage_pct, sim.price_tick)
+                net += inverse_pnl(face, price, fill, direction) - face / fill * sim.commission_pct
+        return float(net)
+
+    def transfer_external_safe(self, amount: Decimal, mark: Decimal, mmr: Decimal, bar: int) -> bool:
+        if not (self.pos_long and self.pos_short) or not amount.is_finite() or not 0 < amount <= self.virt_debt:
+            return False
+        balance, required = self.safe_margin(mark)
+        maintenance = self.maintenance_margin(mark, mmr)
+        if balance < required or balance <= maintenance:
+            return False
+        legs = self.pos_long, self.pos_short, self.long_entry_price, self.short_entry_price, self.fill_count
+        self.virt_debt -= amount
+        self.ledger_base = (self.initial_capital if self.ledger_base is None else self.ledger_base) - amount
+        self.external_safe_coin += amount
+        self.check_accounting(mark, bar, "external_safe")
+        assert legs == (self.pos_long, self.pos_short, self.long_entry_price, self.short_entry_price, self.fill_count)
+        after, _ = self.safe_margin(mark)
+        assert abs(after - balance) < Decimal('1e-20')
+        self.external_safe_log.append({
+            "bar": bar, "coin": float(amount), "available_margin_coin": float(after - required),
+            "long_face_usd": float(self.pos_long), "short_face_usd": float(self.pos_short),
+        })
+        return True
+
+    def safe_margin(self, mark: Decimal) -> Tuple[Decimal, Decimal]:
+        balance = self.get_tpv(mark) - self.virt_debt + self.funding_accounting_offset + self.account_free_margin
+        required = (self.pos_long / self.l_lev + self.pos_short / self.s_lev) / mark
+        return balance, required
+
 
     def bank_trailing_stop_profit(self, price: Decimal) -> Decimal:
         """Move closed-session profit out of the next session's trading capital."""
@@ -943,7 +981,8 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                         since_utc: Optional[str] = None,
                         until_utc: Optional[str] = None,
                         htf_bias_pp: float = 0.0,
-                        htf_mode: str = "between_legs") -> Optional[Dict[str, Any]]:
+                        htf_mode: str = "between_legs",
+                        safe_market_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
     try:
         if quiet:
             logger.setLevel(logging.WARNING)
@@ -1070,9 +1109,49 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
             "end_utc": pd.Timestamp(int(time_window[-1]), unit="ms", tz="UTC").strftime("%Y-%m-%d %H:%M") if time_window is not None and len(time_window) else None,
         }
 
+
+        spot_fee, spot_slippage = 0.001, 0.0005
+        safe_bid_factor = (1 - spot_fee) * (1 - spot_slippage)
+        aux = None
+        if safe_market_dir is not None:
+            cols = ["time", "spot_open", "spot_close", "mark_open", "mark_high", "mark_low",
+                    "mark_close", "funding_rate", "funding_mark"]
+            aux = pd.read_feather(os.path.join(safe_market_dir, f"{base_ticker}_aux.feather"), columns=cols)
+            if aux["time"].duplicated().any():
+                raise ValueError("Duplicate COIN-M auxiliary timestamps")
+            aux = aux.set_index("time").reindex(time_window)
+            prices = aux[cols[1:7]].to_numpy(dtype=float)
+            rates = aux["funding_rate"].to_numpy(dtype=float)
+            rate_marks = aux["funding_mark"].to_numpy(dtype=float)
+            valid_rates = np.isfinite(rates)
+            if (not (np.isfinite(prices) & (prices > 0)).all()
+                    or not np.array_equal(np.isnan(rates), np.isnan(rate_marks))
+                    or not np.all(np.isnan(rates) | (valid_rates & np.isfinite(rate_marks) & (rate_marks > 0)))):
+                raise ValueError("Incomplete COIN-M auxiliary prices or invalid funding")
+            aux = prices
+            opening = float(df["open"].iloc[0])
+            bootstrap = pd.DataFrame([[opening] * 4 + [0]], columns=df.columns)
+            df = pd.concat([bootstrap, df], ignore_index=True)
+            time_window = np.r_[time_window[0] - 60_000, time_window]
+            aux = np.vstack([[aux[0, 0]] * 2 + [opening] * 4, aux])
+            rates = np.r_[np.nan, rates]
+            rate_marks = np.r_[np.nan, rate_marks]
+        opening_bars = int(aux is not None)
+        first_spot = float(aux[1, 0]) if opening_bars else float(df["close"].iloc[0])
+        safe_funding = Decimal(0)
+        safe_funding_n = 0
+        safe_curve_adjustments = []
+        safe_was_below = False
+        safe_mmr = Decimal("0.004")
+        margin_min = None
+        margin_maintenance_min = None
+        safe_skips = 0
+
         first_price = float(df["close"].iloc[0])
         if not math.isfinite(first_price) or first_price <= 0:
             raise ValueError("Invalid first-bar close")
+        if opening_bars and capital_override is None and market["initial_capital_coin"] is None:
+            capital_override = coin_cfg["initial_capital_usd_equivalent"] / (first_spot * (1 + spot_slippage)) * (1 - spot_fee)
         initial_capital = float(capital_override if capital_override is not None else market["initial_capital_coin"] if market["initial_capital_coin"] is not None else coin_cfg["initial_capital_usd_equivalent"] / first_price)
         if not math.isfinite(initial_capital) or initial_capital <= 0:
             raise ValueError("Initial coin capital must be finite and positive")
@@ -1080,6 +1159,9 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
         # Инъекция параметров Кросс-Маржи из конфигурации
         paper_initial_capital: float = portfolio_cfg.get("paper_initial_capital", initial_capital)
         
+        safe_floor = float(coin_cfg["initial_capital_usd_equivalent"])
+        if not math.isfinite(safe_floor) or safe_floor <= 0:
+            raise ValueError("COIN-M SAFE USD floor must be finite and positive")
         trading_initial_capital = initial_capital
         # cash_reserve_usdt is account-level free margin, not portfolio capital: the
         # portfolio stays accounted on trading capital; the reserve only backs the
@@ -1111,11 +1193,6 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
             threshold_surplus = float(t_surplus)
             threshold_deficit = float(t_deficit)
             
-        siphoning_threshold_pct: float = portfolio_cfg.get("siphoning_threshold_pct", 0.0)
-        # config ships reinvestment_ratio as null; 0 = reinvest nothing
-        reinvestment_ratio: float = float(portfolio_cfg.get("reinvestment_ratio") or 0.0)
-        siphoning.validate_config(siphoning_threshold_pct, targets.get("VIRTUAL", {}).get("share", 0),
-                                 reinvestment_ratio, portfolio_cfg.get("siphoning_pct"))
         trail_distance: float = float(config.get("rebalance_share_trail_distance", 0.0))
         if not math.isfinite(trail_distance) or trail_distance < 0:
             raise ValueError("rebalance_share_trail_distance must be a finite non-negative share fraction")
@@ -1136,6 +1213,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
         drawdown_threshold(initial_capital, initial_capital, max_drawdown_limit_pct)
         max_dd_ath = float(initial_capital)
 
+        open_prices = df["open"].to_numpy(dtype=float)
         close_prices: npt.NDArray[np.float64] = df['close'].values.astype(np.float64)
         # adverse-side extremes: exchanges mark liquidation continuously, not only at close
         high_prices: npt.NDArray[np.float64] = df['high'].values.astype(np.float64)
@@ -1253,6 +1331,49 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
         stopped_bar = None
 
         for i in range(len(df)):
+            if i:
+                j = i - 1
+                spot_close = float(aux[j, 1]) if opening_bars else float(close_prices[j])
+                spot_open = float(aux[i, 0]) if opening_bars else float(open_prices[i])
+                previous_mark = Decimal(str(aux[j, 5] if opening_bars else close_prices[j]))
+                open_mark = Decimal(str(aux[i, 2] if opening_bars else open_prices[i]))
+                prior = float(state.history[-1]) + float(safe_funding)
+                if state.pos_long or state.pos_short:
+                    balance, required = state.safe_margin(previous_mark)
+                    available = float(balance - required)
+                    maintenance = float(balance - state.maintenance_margin(previous_mark, safe_mmr))
+                    if margin_min is None or available < margin_min:
+                        margin_min = available
+                    if margin_maintenance_min is None or maintenance < margin_maintenance_min:
+                        margin_maintenance_min = maintenance
+                if opening_bars and i >= 2 and np.isfinite(rates[i]):
+                    delta = (state.pos_short - state.pos_long) / Decimal(str(rate_marks[i])) * Decimal(str(rates[i]))
+                    state.account_free_margin += delta
+                    safe_funding += delta
+                    safe_funding_n += 1
+                marked_usd = prior * spot_close
+                if marked_usd < safe_floor - 1e-8:
+                    safe_was_below = True
+                if (safe_was_below and i >= 1 + opening_bars and marked_usd > safe_floor
+                        and prior > initial_capital and state.pos_long and state.pos_short
+                        and not state.liquidations_counter):
+                    close_trade = Decimal(str(close_prices[j]))
+                    net_at_close = state.safe_close_value(close_trade, prior, sim)
+                    if net_at_close > initial_capital and net_at_close * spot_close * safe_bid_factor > safe_floor:
+                        trade_open = Decimal(str(open_prices[i]))
+                        expected = float(state.get_tpv(trade_open) + state.siphoning_reserve + safe_funding)
+                        net_at_open = state.safe_close_value(trade_open, expected, sim)
+                        amount = net_at_open - safe_floor / (spot_open * safe_bid_factor)
+                        if amount > 1e-8 and net_at_open > initial_capital:
+                            if state.transfer_external_safe(Decimal(str(amount)), open_mark, safe_mmr, i):
+                                safe_was_below = False
+                                event = state.external_safe_log[-1]
+                                event["utc_ms"] = int(time_window[i])
+                                event["virtual_coin_after"] = float(state.virt_debt)
+                                event["available_without_starting_external_coin"] = event["available_margin_coin"] - cash_reserve_usdt
+                            else:
+                                safe_skips += 1
+            safe_curve_adjustments.append(float(state.external_safe_coin + safe_funding))
             mid_price = Decimal(str(close_prices[i]))
 
             # --- HTF share signal: revalue -> measure -> publish -> reset (bar timestamps are opens) ---
@@ -1949,7 +2070,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
             m_short = state.margin_short()
 
             if state.pos_long > 0 or state.pos_short > 0:
-                cross_liq_dist_pct = state.cross_margin_distance_pct(mid_price, mmr)
+                cross_liq_dist_pct = state.cross_margin_distance_pct(Decimal(str(aux[i, 5])) if opening_bars else mid_price, mmr)
 
                 liq_distance_warn_pct = Decimal(str(portfolio_cfg.get("liquidation_distance_warn_pct", 15.0)))
                 liq_distance_crit_pct = Decimal(str(portfolio_cfg.get("liquidation_distance_crit_pct", 8.0)))
@@ -1984,9 +2105,9 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                 # Exchanges mark liquidation continuously: the adverse bar extreme
                 # (high for net-short, low for net-long) is the worst TPV/MM point of the bar.
                 if state.pos_short >= state.pos_long:
-                    adverse_price = Decimal(str(max(high_prices[i], close_prices[i])))
+                    adverse_price = Decimal(str(aux[i, 3] if opening_bars else max(high_prices[i], close_prices[i])))
                 else:
-                    adverse_price = Decimal(str(min(low_prices[i], close_prices[i])))
+                    adverse_price = Decimal(str(aux[i, 4] if opening_bars else min(low_prices[i], close_prices[i])))
                 if post_factum_liquidation_check and state.hard_liquidation_triggered(adverse_price, mmr):
                     liq_price = adverse_price
                     upnl_l = inverse_pnl(state.pos_long, state.long_entry_price, liq_price) if state.pos_long > 0 else Decimal('0')
@@ -2022,46 +2143,9 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                     state.history.append(float(state.dormant_capital))
                     continue
 
-            # --- 4. SAFE Siphoning ---
             tpv_f = state.get_tpv_fast(float(mid_price))
             total_tpv_with_reserve = tpv_f + float(state.siphoning_reserve)
             initial_capital_f = float(state.initial_capital)
-            siphon_amount = siphoning.calculate_amount(
-                state.get_tpv(mid_price), trading_initial_capital, state.virt_debt,
-                siphoning_threshold_pct, reinvestment_ratio, portfolio_cfg.get("siphoning_pct"))
-            if siphon_amount > Decimal('0.1') / mid_price:
-                virtual_before = state.virt_debt
-                took = state.siphon_from_virtual(siphon_amount)
-                state.account_free_margin += took
-                portfolio_cfg["cash_reserve_usdt"] = float(state.account_free_margin)
-                profit_budget.charge(state.profit_book, float(took))
-                state.initial_capital = (state.get_tpv(mid_price) if float(portfolio_cfg.get("siphoning_pct") or 0) > 0
-                                         else Decimal(str(trading_initial_capital)))
-                state.realized_ath = max(0.0, state.realized_ath - float(took))
-                tpv_f = float(state.get_tpv(mid_price))
-                initial_capital_f = float(state.initial_capital)
-                state.check_accounting(mid_price, i, "siphon_virtual")
-                state.siphoning_log.append({
-                    "bar": int(i), "amount": float(took), "reserve": float(state.siphoning_reserve),
-                    "initial_capital": float(state.initial_capital), "active_tpv": tpv_f,
-                    "active_pnl": tpv_f - float(state.initial_capital),
-                    "virtual_before": float(virtual_before), "virtual_after": float(state.virt_debt),
-                })
-                logger.info(f"Bar {i}: SAFE siphoned {took:.4f} from VIRTUAL; active TPV={tpv_f:.4f}, SAFE={state.siphoning_reserve:.4f}")
-                for leg, qty in (("BASE_LONG", state.pos_long), ("BASE_SHORT", state.pos_short)):
-                    state.close_position_for_funding_shortfall(
-                        leg, qty, mid_price, sim, i, trigger="siphon_stop")
-                state.check_accounting(mid_price, i, "siphon_stop")
-                if state.share_trail is not None:
-                    share_trail.reset_all(state.share_trail)
-                state.trailing_stop_triggered = True
-                state.dormant_capital = state.get_tpv(mid_price) + state.siphoning_reserve
-                state.cooldown_until_bar = i + cooldown_bars_duration
-                state.log_event(i, "siphon_stop", float(state.dormant_capital), "SAFE session closed")
-                state.log_event(i, "cooldown_start", float(state.dormant_capital), "SAFE session closed",
-                                until_bar=int(state.cooldown_until_bar), reason="siphon_stop")
-                state.history.append(float(state.dormant_capital))
-                continue
 
             # --- 4c. Trailing Stop ---
             if tpv_f > state.tpv_ath:
@@ -2131,12 +2215,16 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                 logger.warning(f"Bar {i}: Portfolio default: TPV={current_tpv}. Backtest stopped.")
                 close_prices = close_prices[:i + 1]
                 data_window["requested_bars"] = data_window["bars"]
-                data_window["bars"] = i + 1
+                data_window["bars"] = i + 1 - opening_bars
                 if time_window is not None:
                     data_window["end_utc"] = pd.Timestamp(int(time_window[i]), unit="ms", tz="UTC").strftime("%Y-%m-%d %H:%M")
                 break
 
-        equity_curve: npt.NDArray[np.float64] = np.array(state.history)
+        equity_curve: npt.NDArray[np.float64] = (np.array(state.history) + np.asarray(safe_curve_adjustments))[opening_bars:]
+        valuation_prices = (aux[:, 1] if opening_bars else close_prices)[:len(state.history)][opening_bars:]
+        usd_curve = equity_curve * valuation_prices
+        usd_peak = np.maximum(np.maximum.accumulate(usd_curve), safe_floor if opening_bars else initial_capital * first_price)
+        max_dd_usd_pct = float(np.max((usd_peak - usd_curve) / usd_peak) * 100)
         profit_pct: float = (equity_curve[-1] / (initial_capital + 1e-9) - 1) * 100
         max_eq: npt.NDArray[np.float64] = np.maximum(np.maximum.accumulate(equity_curve), initial_capital)
         dd: npt.NDArray[np.float64] = (max_eq - equity_curve) / (max_eq + 1e-9)
@@ -2201,11 +2289,22 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
             "currency": market["margin_asset"],
             "contract_size_usd": float(contract_face),
             "virtual_coin": float(state.virt_debt),
-            "initial_usd_equivalent": initial_capital * first_price,
-            "final_usd_equivalent": float(final_tpv_with_reserve * final_price),
+            "initial_usd_equivalent": safe_floor if opening_bars else initial_capital * first_price,
+            "final_usd_equivalent": float(usd_curve[-1]),
             "external_margin_initial_coin": cash_reserve_usdt,
             "external_margin_end_coin": float(state.account_free_margin),
-            "maintenance_price_basis": "COIN-M trade OHLC proxy, not historical mark",
+            "maintenance_price_basis": "historical mark OHLC" if opening_bars else "COIN-M trade OHLC proxy",
+            "valuation_price_basis": "spot USD via USDT" if opening_bars else "COIN-M trade price proxy",
+            "historical_funding_events": safe_funding_n,
+            "historical_funding_coin": float(safe_funding),
+            "external_safe_coin": float(state.external_safe_coin),
+            "external_safe_usd": float(state.external_safe_coin) * valuation_prices[-1],
+            "external_safe_transfers": state.external_safe_log,
+            "external_safe_blocked_bars": safe_skips,
+            "min_available_margin_coin": margin_min,
+            "min_available_ex_starting_external_coin": None if margin_min is None else margin_min - cash_reserve_usdt,
+            "min_over_maintenance_ex_starting_external_coin": None if margin_maintenance_min is None else margin_maintenance_min - cash_reserve_usdt,
+            "max_dd_usd_pct": max_dd_usd_pct,
             "status": status,
             "stopped_bar": stopped_bar,
             "profit_pct": float(profit_pct),
@@ -2247,6 +2346,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
             "sortino_annualized": float(sortino_annualized),
             "sharpe_ratio": float(sharpe_ratio),
             "equity_curve": equity_curve.tolist(),
+            "equity_usd_curve": usd_curve.tolist(),
             "fills": state.fills,
             "fill_count": state.fill_count,
             "exchange_fill_count": int(state.fill_count - state.internal_transfer_count),
@@ -2270,7 +2370,7 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
             "trading_initial_capital": float(trading_initial_capital),
             "cash_reserve_usdt": float(state.account_free_margin),
             "profit_budget": state.profit_book.get("profit_budget"),
-            "final_equity": float(final_tpv_with_reserve),
+            "final_equity": float(equity_curve[-1]),
             "final_tpv": float(final_tpv_with_reserve),
             "final_unrealized_pnl": float(final_unrealized),
             "realized_pnl_total": float(state.realized_total),
@@ -2313,9 +2413,8 @@ async def run_backtest(config_path: str, data_dir: str, live_mode: bool = False,
                 "share_basis_scale": share_basis_scale,
                 "effective_share_thresholds": {"surplus": threshold_surplus * share_basis_scale,
                                                "deficit": threshold_deficit * share_basis_scale},
-                "siphoning_threshold_pct": float(siphoning_threshold_pct),
-                "siphoning_pct": portfolio_cfg.get("siphoning_pct"),
-                "reinvestment_ratio": float(reinvestment_ratio),
+                "external_safe_floor_usd": safe_floor,
+                "external_safe_source": "unpledged_virtual",
                 "funding_rate_per_day": float(daily_funding_rate),
                 "bars_per_day": int(bars_per_day),
                 "trailing_stop_pct": float(trailing_stop_pct),
@@ -2367,7 +2466,19 @@ def self_test_coin_m() -> None:
     c = CoinPortfolioCalculator({"BTCUSD_PERP_LONG": 1000}, 20000, 0.5, 0, long_entry_price=10000,
         virt_debt=0.5, base_ticker="BTCUSD_PERP", targets={"BASE_LONG": {"leverage": 3}})
     assert abs(c.tpv - d("1.05")) < d("1e-24")
-    print("PASS: inverse LONG/SHORT, harmonic fills, whole contracts, ticks, coin fee, ledger and separate collateral")
+    state = BacktestState(initial_capital=d(2), base_ticker="BTCUSD_PERP", val_cash=d("1.16"),
+                          virt_debt=d(".8"), pos_long=d(1000), pos_short=d(1000),
+                          long_entry_price=d(10000), short_entry_price=d(10000))
+    balance, required = state.safe_margin(d(10000))
+    assert not state.transfer_external_safe(d(".9"), d(10000), d(".004"), 1)
+    assert state.transfer_external_safe(d(".1"), d(10000), d(".004"), 1)
+    assert state.safe_margin(d(10000)) == (balance, required)
+    assert state.external_safe_coin == d(".1") and state.virt_debt == d(".7")
+    assert state.check_accounting(d(10000), 1) == 0
+    state.val_cash = d("-.1")
+    assert not state.transfer_external_safe(d(".1"), d(10000), d(".004"), 2)
+    assert len(state.external_safe_log) == 1
+    print("PASS: inverse contracts, ledger, separate collateral and external SAFE gates")
 
 
 def coin_report(value):
@@ -2393,7 +2504,7 @@ def write_equity_html(result, data_dir, path):
             or times.iloc[-1].strftime("%Y-%m-%d %H:%M") != window["end_utc"]
             or not np.isfinite(equity).all() or not (np.isfinite(prices) & (prices > 0)).all()):
         raise ValueError("Equity and archived close prices must cover the same valid minute window")
-    usd = equity * prices
+    usd = np.asarray(result["equity_usd_curve"], dtype=float)
     if not np.isclose(usd[-1], result["final_usd_equivalent"], rtol=1e-10, atol=1e-8):
         raise ValueError("Last USD point does not match the backtest report")
 
@@ -2443,6 +2554,7 @@ def main():
     parser.add_argument("--ticker", choices=tuple(COIN_M_SPECS), default="BTCUSD_PERP",
                         type=lambda value: value.strip().upper().removesuffix("_PERP") + "_PERP")
     parser.add_argument("--days", type=float, default=365)
+    parser.add_argument("--safe-market-dir", type=Path, help="Aligned auxiliary spot/mark/funding Feather files; otherwise use futures-price proxies and no funding")
     parser.add_argument("--since")
     parser.add_argument("--until")
     parser.add_argument("--out", type=Path, help="Optional new JSON output; never overwrites")
@@ -2460,14 +2572,16 @@ def main():
                       or (args.out and args.html.resolve() == args.out.resolve())):
         parser.error("--html must be a new .html path distinct from --out")
     result = asyncio.run(run_backtest(str(args.config), str(args.data_dir), ticker_override=args.ticker,
-                                     days=args.days, since_utc=args.since, until_utc=args.until, quiet=True))
+                                     days=args.days, since_utc=args.since, until_utc=args.until, quiet=True,
+                                     safe_market_dir=str(args.safe_market_dir) if args.safe_market_dir else None))
     if result is None:
         return 1
     keys = ('market', 'ticker', 'currency', 'status', 'contract_size_usd', 'initial_capital', 'final_equity',
             'initial_usd_equivalent', 'final_usd_equivalent', 'virtual_coin', 'external_margin_initial_coin',
             'external_margin_end_coin', 'profit_pct', 'max_dd_pct', 'account_max_dd_pct', 'cycles',
             'liquidations', 'accounting_ok', 'commission_paid', 'siphoning_reserve', 'initial_build_pending',
-            'maintenance_price_basis', 'data_window')
+            'maintenance_price_basis', 'valuation_price_basis', 'max_dd_usd_pct', 'external_safe_coin',
+            'external_safe_usd', 'external_safe_transfers', 'historical_funding_events', 'data_window')
     print(json.dumps({key: result[key] for key in keys}, indent=2))
     if args.out:
         with args.out.open('x', encoding='utf-8') as f:

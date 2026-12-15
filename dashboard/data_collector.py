@@ -11,6 +11,9 @@ Data Collector — сбор метрик из файлов состояния и
 """
 
 import json
+import math
+import sqlite3
+import time
 import os
 import subprocess
 import sys
@@ -19,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.pm2_status import read_pm2_status
+from core.paper_budget import ticker_history
 try:
     from .log_reader import read_tail, line_count
 except ImportError:
@@ -160,7 +164,7 @@ def _get_ticker_summary(ticker: str, mode: str) -> dict:
     cycles = state.get("rebalance_cycles", state.get("cycles", 0))
 
     # Heartbeat
-    heartbeat_ok, heartbeat_age = _check_heartbeat(ticker, mode)
+    heartbeat_ok, heartbeat_age = _check_heartbeat(ticker, mode, state)
 
     # Статус
     status = "ok"
@@ -190,8 +194,23 @@ def _get_ticker_summary(ticker: str, mode: str) -> dict:
     }
 
 
-def _check_heartbeat(ticker: str, mode: str) -> tuple:
-    """Проверка свежести heartbeat."""
+def _check_heartbeat(ticker: str, mode: str, state: dict) -> tuple:
+    """Check heartbeat freshness for the current session."""
+    if mode == "paper":
+        started = state.get("started_at")
+        updated = state.get("last_update")
+        if (state.get("paper_close_complete") or state.get("startup_blocked") or
+                type(started) not in (int, float) or type(updated) not in (int, float) or
+                not math.isfinite(started) or not math.isfinite(updated) or not 0 < started <= updated):
+            return False, None
+        try:
+            if ticker_history(PROJECT_PATH, ticker)["active_session"] != str(started):
+                return False, None
+        except (OSError, sqlite3.Error, ValueError):
+            return False, None
+        age = time.time() - updated
+        return 0 <= age < HEARTBEAT_MAX_AGE_SEC, int(age)
+
     log_file = LOGS_PATH / f"{mode}_{ticker}.log"
     if not log_file.exists():
         return False, None
@@ -271,7 +290,7 @@ def get_ticker_details(mode: str, ticker: str) -> dict:
             break
 
     # Heartbeat
-    hb_ok, hb_age = _check_heartbeat(ticker, mode)
+    hb_ok, hb_age = _check_heartbeat(ticker, mode, state)
 
     # Последние записи лога
     log_tail = get_log_tail(mode, ticker, 150).get("lines", [])
