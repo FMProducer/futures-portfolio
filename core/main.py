@@ -1751,33 +1751,12 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                     preferred = ("BASE_" + state["rebalance_preferred_side"]) if state.get("rebalance_preferred_side") else None
                     fused_actions = select_tick_actions(fused_actions, initial_build, preferred, delta_bias_side=delta_bias)
                     if fused_actions:
-                        # Log specific trigger reasons
                         for action in fused_actions:
-                            act_type = action.get("type")
-                            side = action.get("position_side", "BOTH")
-                            symbol = action.get("symbol")
-                            diff_usdt = action.get("diff_usdt", 0)
-
-                            key_map = {"ORDER": "BASE_" + side, "VIRTUAL_ORDER": "VIRTUAL"}
-                            key = key_map.get(act_type, symbol)
-
-                            share_suffix = "virt" if key == "VIRTUAL" else key.split('_')[-1].lower()
-                            current_share = Decimal(str(calc_res.get(f"share_{share_suffix}_pct", 0))) / 100
-                            target_share = Decimal(str(targets.get(key, {}).get("share", 0)))
-                            dev = (current_share - target_share) * 100
-
-                            active_thresh = threshold_surplus if dev > 0 else threshold_deficit
-                            trigger_key = key.replace("BASE_", "")
-                            logger.info(f"Rebalance triggered: {trigger_key} deviation {dev:+.2f}% exceeds limit {active_thresh*100:.2f}%")
-
-                        logger.info(f"Rebalance needed ({len(fused_actions)} fused actions). Shares: L:{calc_res['share_long_pct']:.1f}% S:{calc_res['share_short_pct']:.1f}% V:{calc_res['share_virt_pct']:.1f}%\nTPV: {tpv_active:.2f}")
-                        
-                        rebalance_msg = (
-                            f"🔄 <b>Rebalance #{cycles + 1} Starting</b>: <code>{base_ticker}</code>\n"
-                            f"Shares: L:{calc_res['share_long_pct']:.1f}% S:{calc_res['share_short_pct']:.1f}% V:{calc_res['share_virt_pct']:.1f}%\n"
-                            f"TPV: <code>{tpv_total:.2f} USDT</code>"
-                        )
-                        asyncio.create_task(notifier.send_message(rebalance_msg))
+                            logger.debug(
+                                f"Rebalance candidate: {action.get('key', action.get('symbol'))} "
+                                f"trigger={action.get('trigger', 'unknown')} "
+                                f"requested_notional={abs(action['diff_usdt']):.2f} USDT"
+                            )
 
                         # Predictive Circuit Breaker: check margin ratio before submitting new live expansions
                         if not paper_mode and margin_critical > 0:
@@ -1819,7 +1798,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
 
                         any_success = False
                         # 2. Update core states (Virtual Quantity, Paper Positions/Balance)
-                        for res in exec_results:
+                        for result_index, res in enumerate(exec_results):
                             status = res.get("status")
                             pos_side = res.get("type", "UNKNOWN")
 
@@ -1983,7 +1962,18 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                 logger.info(trade_log)
                                 # asyncio.create_task(notifier.send_message(f"<b>{trade_log}</b>"))
                             else:
-                                logger.warning(f"❌ {side} {key} execution status: {status}. Message: {res.get('message')}")
+                                request = fused_actions[result_index] if result_index < len(fused_actions) else {}
+                                details = ""
+                                if "approved_usdt" in res:
+                                    details = (f" (CASH={Decimal(res['cash_budget']):.4g}; "
+                                               f"requested={Decimal(res['requested_usdt']):.4g}; "
+                                               f"affordable={Decimal(res['approved_usdt']):.4g}; "
+                                               f"min={res['min_notional_usdt']} USDT)")
+                                logger.warning(
+                                    f"{request.get('position_side', 'UNKNOWN')} "
+                                    f"{request.get('key', 'UNKNOWN')}{details} "
+                                    f"execution status: {status}. Message: {res.get('message')}"
+                                )
 
                         if profit_budget.ledger(paper_state)["blocked"]:
                             state["startup_blocked"] = True

@@ -788,6 +788,15 @@ class PortfolioExecutor:
                                    "Insufficient confirmed CASH")
                         results_map[id(action)] = {"status": "SKIPPED", "message": message}
                         continue
+                    if not virtual:
+                        minimum = Decimal(str((portfolio_cfg or {}).get("min_notional_usdt", 6.0)))
+                        if approved["diff_usdt"] < minimum <= requested:
+                            results_map[id(action)] = {
+                                "status": "SKIPPED", "message": "Insufficient confirmed CASH",
+                                "cash_budget": str(budget), "requested_usdt": str(requested),
+                                "approved_usdt": str(approved["diff_usdt"]), "min_notional_usdt": str(minimum),
+                            }
+                            continue
             try:
                 result = await self._execute_single_action(approved, price, paper_mode, portfolio_cfg or {}, step_sizes or {}, batch_state, None)
             except Exception as exc:

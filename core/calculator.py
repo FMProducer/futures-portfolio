@@ -290,8 +290,8 @@ class PortfolioCalculator:
             current_share = shares[key]
             diff_share = current_share - target_share # Positive if surplus (actual > target)
             
+            flags = (trail_flags or {}).get(key)
             if not ignore_limits:
-                flags = (trail_flags or {}).get(key)
                 if flags is not None:
                     # Trailing gates the direction: readiness from observed extrema
                     # replaces the raw threshold test for futures legs.
@@ -351,6 +351,8 @@ class PortfolioCalculator:
                 "requested_usdt": float(abs(diff_usdt)),
                 "approved_usdt": float(abs(diff_usdt)),
                 "diff_equity": float(diff_equity),
+                "trigger": ("initial_allocation" if ignore_limits else
+                            "share_trail" if flags is not None else "share_threshold"),
                 "leverage": float(lev),
                 "is_reduction": diff_share > 0
             }

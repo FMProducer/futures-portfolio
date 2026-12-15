@@ -19,6 +19,41 @@ def setup_executor(price=1339.88):
 
 
 CFG = {'min_notional_usdt': 6, 'targets': {'BASE_LONG': {'leverage': 7}, 'BASE_SHORT': {'leverage': 7}}}
+
+
+@pytest.mark.asyncio
+async def test_evaa_trailing_rebound_waits_when_cash_cannot_fund_minimum():
+    from core.calculator import PortfolioCalculator
+    from core.share_trail import fresh_state
+    from core.executor import PAPER_COMMISSION_RATE, PAPER_SLIPPAGE_RATE
+
+    price = D("0.5222")
+    wallet = dict(balance=1081.2322394659411, positions={"EVAAUSDT_LONG": 2566.5, "EVAAUSDT_SHORT": 399.9},
+                  long_entry_price=0.6578016532915707, short_entry_price=0.7695345380354505)
+    targets = {"BASE_LONG": {"share": .25, "leverage": 3}, "BASE_SHORT": {"share": .25, "leverage": 3},
+               "VIRTUAL": {"share": .50, "leverage": 1}}
+    virtual = D("415.90397114487681450")
+    calc = PortfolioCalculator(wallet["positions"], price, D(str(wallet["balance"])) - virtual,
+        0, long_entry_price=wallet["long_entry_price"], short_entry_price=wallet["short_entry_price"],
+        virt_debt=virtual, base_ticker="EVAAUSDT", targets=targets,
+        commission_pct=PAPER_COMMISSION_RATE, slippage_pct=PAPER_SLIPPAGE_RATE)
+    trail = fresh_state()
+    trail["BASE_SHORT"]["trough"] = "0.1965856462988721748581027170"
+    args = (targets, .0452, .0412, calc.tpv)
+    assert calc.calculate_rebalance(*args)["actions"] == []
+    request, = calc.calculate_rebalance(*args, share_trail=trail, trail_distance=.0342)["actions"]
+    assert request["trigger"] == "share_trail" and request["key"] == "BASE_SHORT"
+    assert request["diff_usdt"] == pytest.approx(19.63939, abs=.05)
+    assert 0 < calc.raw_cash < D("0.000001")
+
+    executor = setup_executor(float(price))
+    with patch.object(executor, "_execute_single_action", wraps=executor._execute_single_action) as execute:
+        result, = await executor.execute_actions([request], price, True,
+            dict(min_notional_usdt=7, targets=targets), {"EVAAUSDT": .1}, wallet, cash_budget=calc.raw_cash)
+        execute.assert_not_awaited()
+    assert result["status"] == "SKIPPED" and result["message"] == "Insufficient confirmed CASH"
+    assert 0 < D(result["approved_usdt"]) < 7
+    assert trail["BASE_SHORT"]["trough"] == "0.1965856462988721748581027170"
 PAPER = {'balance': 1000, 'positions': {'ZECUSDT_LONG': 1, 'ZECUSDT_SHORT': 1},
          'long_entry_price': 1339.88, 'short_entry_price': 1339.88,
          'profit_budget': {'balance': '50', 'receipts': {}, 'blocked': False}}
