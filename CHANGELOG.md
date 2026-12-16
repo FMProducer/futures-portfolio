@@ -1,5 +1,17 @@
 CHANGELOG — Prosperous BOT Futures Portfolio
 
+## 2026-12-16 — PAPER: диагностика CASH и подавление повторов
+
+- EVAAUSDT: штатный трейлинг больше не выдаётся за превышение обычного порога. PAPER-заявка, которую CASH уменьшил ниже минимального номинала, отсекается до исполнения, без ложного объявления старта ребаланса.
+- UAIUSDT: один WARNING на эпизод по ноге; последние попытки сохраняются в состоянии для мониторинга. На 01:24 Таллин по UAI проверен один WARNING после запуска в 01:04:25 и более поздние пропуски в счётчике; доставка уведомления и восстановление после подтверждённого увеличения в работе не проверены.
+- AKEUSDT: офлайн-паритет после разделения SAFE и маржи подтверждён повтором владельца (197 865 свечей, 661 исполнение, exit 0); это не допуск в REAL. [Общий протокол](file:///D:/Obsidian/MyVault/Hermes/Projects/futures-portfolio/futures-portfolio-worklog-2026-12-16.md).
+
+## 2026-12-16 — Исследование USDT‑M: SAFE без закрытия ног
+
+- Изолированный кандидат: перевод в SAFE без закрытия LONG/SHORT и без зачисления в свободную маржу; 92 офлайн-проверки. Не внедрялся в рабочие процессы.
+- Прогон владельца: 10 тикеров, 422 715 свечей на тикер, equity −7 894,52 USDT, 1 ликвидация AKEUSDT; итоговая строка −283 285,44 USDT требует сверки отдельной корректировки. [График](reports/48h_equity_20261215T231537_999143Z.html).
+- В 01:20 Таллин владелец отложил эксперимент на четыре дня. Напоминание 20 декабря в 01:20, без автозапуска. На момент записи в рабочем дереве подтверждён прежний блок SAFE с закрытием, экспериментальный код не восстанавливался. [Протокол](file:///D:/Obsidian/MyVault/Hermes/Projects/futures-portfolio/futures-portfolio-usdtm-safe-no-close-2026-12-16.md).
+
 ## 2026-12-15 — PAPER: отделение SAFE и пополнение восьмого слота
 
 - SAFE — реализованная выведенная прибыль, не свободная маржа. PAPER-квитанции хранятся в `paper_safe_credits`; недостающее до полной стартовой аллокации списывается через `safe_topup` атомарно вместе с резервированием. Нехватка SAFE откладывает запуск без частичного списания; REAL не изменён.
@@ -1590,3 +1602,7 @@ Related: [[Docs/futures-portfolio-paper-swarm-dashboard-2026-10-25]], [[Docs/cha
 - User requested testing all proposals against accumulated PAPER data before selecting numerical REAL risk limits. No REAL activation or production policy change is authorized by the research results alone.
 
 - PAPER study completed on 18 closed returns: +399.05448377 USDT; open reported Net -317.23874350344124 USDT. Across 51,542 recorded events, neither per-session nor cumulative qualification produced an admission at the retained 15-cycle / positive-Net threshold. Six focused tests and independent ledger/hash checks pass. Numerical REAL risk limits and counterfactual rotation returns remain unidentifiable; no production selection change or REAL activation was made.
+
+## 2026-12-16 — PAPER: возобновление запуска после закрытой сессии
+
+- RIVERUSDT: повторный запуск после подтверждённого возврата старого кошелька использует новую аллокацию без второго возврата и SAFE-дебета. Отказ при неподтверждённом архиве/реестре сохранён. 71 unit-тест прошёл на изолированной копии; рабочий следующий цикл и 8/8 ещё не подтверждены.

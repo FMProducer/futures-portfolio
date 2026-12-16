@@ -338,7 +338,11 @@ async def reset_bot_state_files(ticker: str, is_paper: bool, config: dict, capit
     if final_capital < 5:
         raise ValueError(f"Starting capital below BACKTEST restart minimum: {ticker}")
     if capital_override is not None and old_wallet and final_capital > float(old_wallet["balance"]) + 1e-8:
-        raise ValueError(f"Starting capital exceeds confirmed wallet: {ticker}")
+        from core.paper_budget import pending_restart_capital
+        if not (is_paper and old_state.get("paper_close_complete") and (CORE_PATH / "paper_budget.sqlite").is_file()
+                and pending_restart_capital(BASE_PATH, ticker, old_state, old_wallet)
+                == Decimal(str(final_capital)).quantize(Decimal("0.00000001"))):
+            raise ValueError(f"Starting capital exceeds confirmed wallet: {ticker}")
 
     if old_state and (old_state.get("trailing_stop_triggered") or old_state.get("trailing_stop_violation_start", 0.0) > 0.0):
         logger.warning(f"📉 Обнаружен Trailing Stop для {ticker}. Капитал ребазирован: {config_capital} -> {final_capital}")
@@ -584,8 +588,11 @@ async def start_bot(ticker: str, is_paper: bool = True, config: dict = None):
                 raise ValueError(f"PAPER terminal close is unverified: {ticker}")
             if not (CORE_PATH / "paper_budget.sqlite").exists():
                 raise ValueError(f"PAPER restart requires capital pool reconciliation: {ticker}")
-            from core.paper_budget import release
-            release(BASE_PATH, ticker, existing, wallet)
+            if f"p_{ticker}" in await get_running_bots_info():
+                return
+            from core.paper_budget import pending_restart_capital, release
+            if pending_restart_capital(BASE_PATH, ticker, existing, wallet) is None:
+                release(BASE_PATH, ticker, existing, wallet)
             restart_capital = float(wallet["balance"])
         else:
             connector = BinanceConnector(

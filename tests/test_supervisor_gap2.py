@@ -257,7 +257,7 @@ async def test_start_bot_paper_reserve_zero_defers(tmp_path, monkeypatch):
     (tmp_path / "paper_budget.sqlite").touch()
     monkeypatch.setattr(manager, "_last_start_time", {})
     monkeypatch.setattr(paper_budget, "reserve",
-                        lambda base, ticker, cap: (Decimal("0"), False, "id-1"))
+                        lambda base, ticker, cap, *, fund_from_safe: (Decimal("0"), False, "id-1"))
     monkeypatch.setattr(paper_budget, "ticker_history",
                         lambda base, ticker: {"loss_at": 0.0})
     config = {"portfolios": [{"paper_initial_capital": 1000}]}

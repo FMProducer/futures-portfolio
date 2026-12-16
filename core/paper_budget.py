@@ -187,6 +187,58 @@ def safe_receipts(root, ticker, state):
     return receipts
 
 
+def pending_restart_capital(root, ticker, state, wallet):
+    """Prove that a new unbound reservation follows this already returned close."""
+    with ctx_closing(sqlite3.connect(database(root).resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        with db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT capital FROM allocations WHERE ticker=? AND released=0 AND session IS NULL",
+                             (ticker,)).fetchone()
+            if row is None:
+                return None
+            events = db.execute(
+                "SELECT ts,kind,amount FROM events WHERE ticker=? AND kind IN ('reserve','adopt','return')"
+                " ORDER BY rowid DESC LIMIT 3", (ticker,)).fetchall()
+    identity = str(state["started_at"])
+    opened = Decimal(identity)
+    closed = Decimal(str(state.get("paper_closed_at", 0)))
+    positions = wallet.get("positions", {})
+    if (not ticker.isascii() or not ticker.isalnum() or not opened.is_finite() or not closed.is_finite()
+            or not 0 < opened <= closed or not state.get("paper_close_complete")
+            or state.get("base_ticker") != ticker or wallet.get("base_ticker") != ticker
+            or not all(f"{ticker}_{leg}" in positions for leg in ("LONG", "SHORT"))
+            or any(Decimal(str(q)) != 0 for q in positions.values())
+            or any(state.get(k) for k in ("rebalance_inflight", "initial_build_pending", "startup_blocked", "cash_invariant_violation"))
+            or (state.get("funding_halt") or {}).get("active")
+            or list(database(root).parent.glob(f"paper_state_{ticker}.json.funding_intent*"))):
+        raise ValueError(f"PAPER pending restart requires a confirmed flat close: {ticker}")
+    safed = amount(state.get("siphoning_reserve", 0))
+    if safed and safe_receipts(root, ticker, state) != [safed]:
+        raise ValueError(f"PAPER pending restart SAFE receipt mismatch: {ticker}")
+    archive = json.loads(_read_bytes_with_retry(database(root).parents[1] / "history" /
+                                               f"paper_close_{ticker}_{identity}.json"))
+    suffix = f"{identity}:{state.get('rebalance_cycles', 0)}"
+    event = archive.get("close_event")
+    if (archive.get("state") != state or archive.get("paper_state") != wallet
+            or Decimal(str(archive.get("timestamp"))) != closed
+            or event not in (f"stop:{suffix}", f"trailing:{suffix}")
+            or not any(r.get("event_id") == event and r.get("type") == leg
+                       and r.get("symbol") == f"{ticker}_{leg}" and str(r.get("reduce_only")).lower() == "true"
+                       for leg in ("LONG", "SHORT")
+                       if (r := wallet.get("share_fill_receipts", {}).get(f"paper-close:{event}:{leg}", {})))):
+        raise ValueError(f"PAPER pending restart archive mismatch: {ticker}")
+    if len(events) != 3:
+        raise ValueError(f"PAPER pending restart has no prior capital return: {ticker}")
+    reserved, returned, previous = events
+    if (reserved[1] != "reserve" or returned[1] != "return" or previous[1] not in ("reserve", "adopt")
+            or not (previous[0] <= (float(opened) if previous[1] == "reserve" else returned[0])
+                    and float(closed) <= returned[0] < reserved[0])
+            or amount(row[0]) != amount(reserved[2]) or amount(returned[2]) != amount(wallet["balance"])
+            or abs(amount(wallet["balance"]) + safed - Decimal(str(state["last_tpv"]))) > Decimal("0.0001")):
+        raise ValueError(f"PAPER pending restart ledger mismatch: {ticker}")
+    return amount(row[0])
+
+
 def release(root, ticker, state, wallet, rotation=False):
     if not state.get("paper_close_complete") or any(Decimal(str(q)) != 0 for q in wallet.get("positions", {}).values()):
         raise ValueError("PAPER capital return requires confirmed flat close")
@@ -275,7 +327,14 @@ def reconcile_terminal_allocations(root, recover=False):
 
     for ticker, capital, identity in rows:
         try:
-            if not ticker.isascii() or not ticker.isalnum() or not identity:
+            if not ticker.isascii() or not ticker.isalnum():
+                raise ValueError("Unidentified PAPER allocation")
+            if not identity:
+                state = safe_load_json_sync(str(root/"core"/f"paper_state_{ticker}.json"), {})
+                if state.get("paper_close_complete"):
+                    wallet = json.loads(_read_bytes_with_retry(root/"core"/f"paper_shadow_{ticker}.json"))
+                    if pending_restart_capital(root, ticker, state, wallet) is not None:
+                        continue
                 raise ValueError("Unidentified PAPER allocation")
             number = Decimal(identity)
             if not number.is_finite() or number <= 0:
