@@ -14,8 +14,8 @@
   "scanner_min_volume_usdt": 15000000,
   "tickerspool": true,
   "real_use_cumulative_paper_cycles": true,
-  "min_cycles_for_rotation": 8,
-  "max_bots": 8,
+  "min_cycles_for_rotation": 2,
+  "max_bots": 9,
   "paper_mode_bots": 8,
   "paper_idle_hours": 0,
   "max_replace_per_cycle": 1,
@@ -43,9 +43,9 @@
     {
       "name": "SyntheticMarketNeutral",
       "initial_capital": 20.0,
-      "cash_reserve_usdt": 70.0,
       "paper_initial_capital": 1000.0,
       "paper_account_free_margin": 250000,
+      "cash_reserve_usdt": 70.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
       "margin_ratio_critical": 1.5,
@@ -89,7 +89,7 @@
   ],
   "rebalance_share_trail_distance": 0.0342,
   "live_swarm": [],
-  "use_real_whitelist": false,
+  "use_real_whitelist": true,
   "real_whitelist": [
     "POWERUSDT"
   ],
