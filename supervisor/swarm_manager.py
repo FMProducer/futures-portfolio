@@ -952,7 +952,7 @@ async def manage_swarm():
                   and config.get("max_bots", 10) <= config.get("paper_mode_bots", 9))
     if paper_only:
         running = await get_pm2_processes()
-        if (config.get("live_swarm") or config.get("real_whitelist")
+        if (config.get("live_swarm")
                 or any(p.get("name", "").startswith("real-") for p in running)):
             raise RuntimeError("Paper-only swarm refuses to manage existing REAL bots or allocations")
         logger.info("PAPER ONLY: exchange reconciliation and REAL process management disabled.")

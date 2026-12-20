@@ -867,9 +867,10 @@ async def test_pending_reservation_is_retained_without_process(tmp_path, offline
 
 
 @pytest.mark.asyncio
-async def test_paper_only_swarm_never_manages_exchange_or_real(tmp_path):
+@pytest.mark.parametrize("whitelist", [[], ["POWERUSDT"]])
+async def test_paper_only_swarm_never_manages_exchange_or_real(tmp_path, whitelist):
     cm, saved, connector, stop, start = _cm_manage_swarm(
-        tmp_path, config_overrides={"max_bots": 10, "paper_mode_bots": 10},
+        tmp_path, config_overrides={"max_bots": 10, "paper_mode_bots": 10, "real_whitelist": whitelist},
         running_bots={"r_FOREIGN": {"paper": False, "name": "real-foreign"}},
         scanner=[{"symbol": "X", "score": 1}],
     )
@@ -895,22 +896,77 @@ async def test_paper_only_swarm_never_manages_exchange_or_real(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("conflict", ["process", "live_swarm", "real_whitelist"])
+@pytest.mark.parametrize("conflict", ["process", "live_swarm", "lookup"])
 async def test_paper_only_swarm_rejects_real_conflicts(tmp_path, conflict):
     overrides = {"max_bots": 10, "paper_mode_bots": 10}
-    if conflict != "process":
+    if conflict == "live_swarm":
         overrides[conflict] = ["FOREIGN"]
     cm, saved, connector, stop, start = _cm_manage_swarm(
         tmp_path, config_overrides=overrides,
     )
     processes = [{"name": "real-foreign"}] if conflict == "process" else []
-    with cm, patch(f"{M}.get_pm2_processes", AsyncMock(return_value=processes)), \
-            pytest.raises(RuntimeError, match="Paper-only swarm refuses"):
+    error = RuntimeError("PM2 lookup unavailable") if conflict == "lookup" else None
+    expected = "PM2 lookup unavailable" if error else "Paper-only swarm refuses"
+    with cm, patch(f"{M}.get_pm2_processes", AsyncMock(return_value=processes, side_effect=error)), \
+            pytest.raises(RuntimeError, match=expected):
         await manage_swarm()
     connector.assert_not_called()
     start.assert_not_awaited()
     stop.assert_not_awaited()
     assert saved == {}
+
+
+@pytest.mark.asyncio
+async def test_paper_only_swarm_refills_after_terminal_return(tmp_path):
+    from types import SimpleNamespace
+    from core import paper_budget as budget
+    from test_paper_terminal_reconcile import terminal, save
+
+    active = [f"BOT{i}USDT" for i in range(7)]
+    candidate = "POWERUSDT"
+    for index, whitelist in enumerate(([], [candidate])):
+        root = tmp_path / str(index)
+        root.mkdir()
+        state, wallet = terminal(root)
+        save(root, state, wallet)
+        import sqlite3
+        with sqlite3.connect(budget.database(root)) as db:
+            db.execute("UPDATE account SET initial='8000', cash='7000'")
+        for ticker in active:
+            budget.reserve(root, ticker, 1000)
+        # The parent module replaces read_budget with an empty fixture. The
+        # equivalent package import exposes the actual SQLite reader.
+        from futures_portfolio.core.paper_budget import read_budget as read
+        assert len(read(root)["allocations"]) == 8
+
+        cm, saved, connector, stop, start = _cm_manage_swarm(
+            root, config_overrides={"max_bots": 8, "paper_mode_bots": 8,
+                                    "supervisor_interval_days": 0.001,
+                                    "real_whitelist": whitelist},
+            running_bots={f"p_{t}": {"paper": True, "name": f"paper-{t}"} for t in active},
+            scanner=[{"symbol": t, "score": 1} for t in active + [candidate]],
+        )
+        now = SimpleNamespace(time=lambda: 1000)
+        with cm, patch(f"{M}.get_pm2_processes", AsyncMock(return_value=[])), \
+                patch("core.paper_budget.read_budget", read), \
+                patch("core.paper_budget.time", now), \
+                patch(f"{M}.reconcile_swarm_state", AsyncMock()) as reconcile:
+            await manage_swarm()
+            assert set(read(root)["allocations"]) == set(active)
+            assert str(read(root)["cash"]) == "1039.4821"
+            start.assert_not_awaited()
+            reconcile.assert_not_awaited()
+            assert saved == {}
+            now.time = lambda: 1301
+            await manage_swarm()
+            connector.assert_not_called()
+            stop.assert_not_awaited()
+            start.assert_awaited_once_with(candidate, is_paper=True, config=saved)
+            reconcile.assert_awaited_once_with(active + [candidate], "paper")
+            assert saved["live_swarm"] == []
+            assert saved["real_whitelist"] == whitelist
+            with sqlite3.connect(budget.database(root)) as db:
+                assert db.execute("SELECT COUNT(*) FROM events WHERE kind='return'").fetchone()[0] == 1
 
 
 @pytest.mark.asyncio
