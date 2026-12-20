@@ -90,18 +90,28 @@
   "rebalance_share_trail_distance": 0.0342,
   "live_swarm": [],
   "use_real_whitelist": false,
-  "real_whitelist": [],
-  "black_list": [],
+  "real_whitelist": [
+    "POWERUSDT"
+  ],
+  "black_list": [
+    "WOOUSDT",
+    "RIVERUSDT",
+    "BLESSUSDT",
+    "EVAAUSDT",
+    "STABLEUSDT",
+    "IOTXUSDT",
+    "BULLAUSDT"
+  ],
   "toxic_blacklist": {},
   "toxic_blacklist_paper": {},
   "toxic_blacklist_real": {},
   "tickers": [
-    "AIAUSDT",
     "BIGTIMEUSDT",
+    "BLESSUSDT",
     "BULLAUSDT",
-    "EVAAUSDT",
     "IOTXUSDT",
-    "RIVERUSDT",
+    "JELLYJELLYUSDT",
+    "POWERUSDT",
     "STABLEUSDT",
     "UAIUSDT"
   ],
@@ -134,6 +144,8 @@
     "paper:TRUTHUSDT:1797241402.1315234:9": "31.357141195394497",
     "paper:EDENUSDT:1797268959.0087638:5": "29.46253108879012",
     "paper:TRUTHUSDT:1797311932.5329244:2": "37.83365769805937",
-    "paper:IDOLUSDT:1797362756.695819:2": "32.53530532983194"
+    "paper:IDOLUSDT:1797362756.695819:2": "32.53530532983194",
+    "paper:EVAAUSDT:1797052457.7775319:20": "29.950728516685743",
+    "paper:AIAUSDT:1797411789.56129:2": "30.24415947517999"
   }
 }
