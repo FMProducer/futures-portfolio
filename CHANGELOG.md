@@ -1,5 +1,12 @@
 CHANGELOG — Prosperous BOT Futures Portfolio
 
+- 22:30 уточнение: config.json:3–5 limit_order_enabled=false, offset=0.1, timeout=30. Обход настройки в executor.py:536–540 (04985e8a) до :547; gate ca186c6e :716–732. Исполнителю дополнение msg_7a8c424772b7, отсутствие LIMIT при false и строгий CASH должны быть доказаны на стенде. 
+
+## 2026-12-22 — POWERUSDT: исследование LIMIT IOC/GTX завершено, только MARKET
+
+- 22:26 Таллин: SELL LIMIT IOC/FOK не доказали верхний предел совокупной маржи и комиссии каждого partial fill; текущая проверка `PERCENT_PRICE` не доказывает повторную валидацию resting BUY при исполнении. Публичный MCP Binance подтвердил POWERUSDT maxPrice=200, multiplierUp=1.15, MIN_NOTIONAL=5; статический потолок непрактичен для 20 USDT. Ревью `msg_4d8933b6a466`, `msg_ef3f4cc7a97b`. GTX с фиксированной resting price и предрезервом рассмотрен как условная альтернатива; гарантия цены/комиссии и эквивалентность не доказаны. Ответ Google AI не официальный ответ Binance.
+- Решение владельца: только MARKET, без LIMIT/IOC/GTX; старт 20 USDT, комиссия и проскальзывание из него, пропорционально меньшие начальные LONG/SHORT при сохранении VIRTUAL; CASH ≥ 0 без исключений, внешний резерв 180 не расходуется при начальной аллокации. OpenCode новый офлайн handoff `msg_a26d5857f585`, рабочий REAL NO-GO. [Полный протокол LIMIT и ссылки](obsidian://open?vault=MyVault&file=Hermes%2FProjects%2Ffutures-portfolio%2Ffutures-portfolio-power-limit-execution-research-2026-12-22). Код, конфиг, чужие изменения, рой не тронуты; торговых вызовов не было.
+
 ## 2026-12-20 — PAPER-only: независимость от списка REAL
 
 - 02:59:30 Таллин, master c3193c87; убрано только условие real_whitelist из запрета PAPER-only. POWERUSDT сохранён в списке по решению владельца; конфиг не менялся, REAL запрещён до отдельного решения. Непустой live_swarm, процесс real-* и недоступный статус PM2 по-прежнему прерывают цикл.

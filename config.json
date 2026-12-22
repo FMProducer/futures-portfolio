@@ -45,7 +45,7 @@
       "initial_capital": 20.0,
       "paper_initial_capital": 1000.0,
       "paper_account_free_margin": 250000,
-      "cash_reserve_usdt": 70.0,
+      "cash_reserve_usdt": 180.0,
       "paper_min_free_margin_pct": 15.0,
       "margin_ratio_warning": 3.0,
       "margin_ratio_critical": 1.5,
@@ -111,8 +111,8 @@
     "BULLAUSDT",
     "ICNTUSDT",
     "IOTXUSDT",
+    "SKYAIUSDT",
     "STABLEUSDT",
-    "TACUSDT",
     "UAIUSDT"
   ],
   "base_ticker": "BIGTIMEUSDT",
@@ -148,6 +148,7 @@
     "paper:EVAAUSDT:1797052457.7775319:20": "29.950728516685743",
     "paper:AIAUSDT:1797411789.56129:2": "30.24415947517999",
     "paper:JELLYJELLYUSDT:1797695514.605878:5": "30.50834451045996",
-    "paper:INITUSDT:1797730033.621138:4": "33.91554161287029"
+    "paper:INITUSDT:1797730033.621138:4": "33.91554161287029",
+    "paper:TACUSDT:1797850960.301621:2": "29.508063532782998"
   }
 }
