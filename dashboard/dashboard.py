@@ -200,10 +200,12 @@ def create_app():
         sup = next((p for p in pm2_list if p.get("name") == "supervisor-service"), None)
         supervisor_ok = sup is not None and sup.get("status") == "online"
 
-        # Check real bots heartbeat (max 1 stale allowed)
-        from data_collector import _find_state_files, _get_ticker_summary
-        real_bots = [_get_ticker_summary(ticker, "real") for ticker in _find_state_files("real")]
-        stale_count = sum(1 for b in real_bots if not b.get("heartbeat_ok", True))
+        # Check active REAL bots heartbeat (closed/unknown do not count as active).
+        from data_collector import _real_tickers, _get_ticker_summary
+        real_bots = [_get_ticker_summary(ticker, "real") for ticker in _real_tickers()]
+        active_real = [b for b in real_bots if b.get("classification") == "active"]
+        unknown_real = [b for b in real_bots if b.get("classification") == "unknown"]
+        stale_count = sum(1 for b in active_real if not b.get("heartbeat_ok", True))
         bots_ok = stale_count <= 1
 
         status = "ok" if (supervisor_ok and bots_ok) else "degraded"
@@ -214,7 +216,9 @@ def create_app():
             "timestamp": now.isoformat(),
             "supervisor": "online" if supervisor_ok else "offline",
             "stale_bots": stale_count,
-            "real_bots": len(real_bots),
+            "real_bots": len(active_real),
+            "real_unknown_bots": len(unknown_real),
+            "real_closed_bots": sum(1 for b in real_bots if b.get("classification") == "closed"),
         }), code
 
     # ─── API endpoints ─────────────────────────────────────────

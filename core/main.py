@@ -25,7 +25,7 @@ from core.connector import BinanceConnector
 from core.calculator import PortfolioCalculator, select_tick_actions
 from core import backtest_rules
 from core.capital import capital_with_reserve, trailing_stop_active, validate_virtual_balance, finite_virtual_balance
-from core.executor import PortfolioExecutor, PAPER_COMMISSION_RATE, PAPER_SLIPPAGE_RATE, validate_paper_positions
+from core.executor import PortfolioExecutor, PAPER_COMMISSION_RATE, PAPER_SLIPPAGE_RATE, validate_paper_positions, require_bounded_real_execution
 from core.funding import json_decimal
 from core.notifier import TelegramNotifier
 from core.paper_close import book_unsettled_cash_loss, settled_wallet_balance
@@ -120,6 +120,363 @@ def _paper_guard_metrics(paper_state: dict, base_ticker: str, price: float,
         return collateral, maintenance, -100.0
     distance = float((collateral - maintenance) / collateral * Decimal('100'))
     return collateral, maintenance, distance
+
+
+def _real_owner_and_snapshot_confirmed(allocation_root, connector, base_ticker, state, wallet):
+    """Read-only owner/snapshot confirmation for REAL execution admission."""
+    from core.real_allocation import validate, account_key
+    try:
+        source = state.get("live_funding")
+        if not isinstance(source, dict) or source.get("blocked"):
+            raise ValueError("REAL funding boundary missing or blocked")
+        allocation = source.get("allocation")
+        if not isinstance(allocation, dict):
+            raise ValueError("REAL owner allocation is not confirmed")
+        if (source.get("symbol") != base_ticker or state.get("base_ticker") != base_ticker
+                or wallet.get("base_ticker") != base_ticker):
+            raise ValueError("REAL owner snapshot ticker mismatch")
+        if wallet.get("live_funding_snapshot") != {
+                "symbol": source.get("symbol"), "snapshot_ms": source.get("snapshot_ms")}:
+            raise ValueError("REAL owner snapshot markers mismatch")
+        if state.get("startup_blocked"):
+            raise ValueError("REAL state requires reconciliation")
+        validate(allocation_root, allocation, base_ticker, account_key(connector))
+    except Exception as error:
+        return False, str(error)
+    return True, ""
+
+
+def _real_has_open_positions(wallet):
+    positions = wallet.get("positions") if isinstance(wallet, dict) else None
+    if not isinstance(positions, dict):
+        return False
+    for qty in positions.values():
+        try:
+            value = Decimal(str(qty))
+        except Exception:
+            return True
+        if not value.is_finite() or value < 0 or value != 0:
+            return True
+    return False
+
+
+def _verify_preserved_initial_build_receipts(base_ticker, targets, wallet, step_sizes, state):
+    """Require durable fill receipts matching each already-open leg before any retry order."""
+    proofs, reasons = {}, []
+    step = Decimal(str(step_sizes.get(base_ticker, 0) if step_sizes else 0))
+    tolerance = step if step.is_finite() and step > 0 else Decimal(0)
+    try:
+        receipts = profit_budget.ledger(wallet)["receipts"]
+    except Exception as error:
+        return {}, [f"durable fill receipts unavailable: {error}"]
+    if not isinstance(receipts, dict):
+        return {}, ["durable fill receipts invalid"]
+    positions = wallet.get("positions", {})
+    prior_review = state.get("initial_build_review") or {}
+    prior_legs = prior_review.get("legs") if isinstance(prior_review, dict) else None
+    for leg in ("LONG", "SHORT"):
+        key = f"BASE_{leg}"
+        if float(targets.get(key, {}).get("share", 0)) <= 0:
+            continue
+        side_key = f"{base_ticker}_{leg}"
+        try:
+            actual = Decimal(str(positions.get(side_key, 0)))
+        except Exception:
+            actual = Decimal("NaN")
+        if not actual.is_finite() or actual < 0:
+            reasons.append(f"{key} position invalid")
+            continue
+        if actual <= 0:
+            continue
+        matching = []
+        for identity, payload in receipts.items():
+            if not isinstance(payload, dict):
+                reasons.append(f"{key} durable receipt payload invalid")
+                continue
+            if (payload.get("type") == leg and payload.get("symbol") == side_key
+                    and payload.get("side") == ("BUY" if leg == "LONG" else "SELL")):
+                matching.append((identity, payload))
+        if not matching:
+            reasons.append(f"{key} has a position without a durable fill receipt")
+            continue
+        total_qty = Decimal(0)
+        fees = Decimal(0)
+        identities = []
+        valid = True
+        for identity, payload in matching:
+            if not isinstance(identity, str) or not identity or identity in identities:
+                reasons.append(f"{key} duplicate or invalid durable execution_id")
+                valid = False
+                continue
+            identities.append(identity)
+            try:
+                qty = Decimal(str(payload.get("qty", 0)))
+                price = Decimal(str(payload.get("price", 0)))
+                fee = Decimal(str(payload.get("commission", 0)))
+            except Exception:
+                reasons.append(f"{key} durable receipt facts unreadable")
+                valid = False
+                continue
+            if (not qty.is_finite() or qty <= 0 or not price.is_finite() or price <= 0
+                    or not fee.is_finite() or fee < 0
+                    or payload.get("reduce_only") not in ("False", False)
+                    or str(payload.get("initial_build")) not in ("True", "true")):
+                reasons.append(f"{key} durable receipt facts invalid")
+                valid = False
+                continue
+            total_qty += qty
+            fees += fee
+        if not valid:
+            continue
+        if abs(total_qty - actual) > Decimal("1e-12"):
+            reasons.append(
+                f"{key} durable receipt size mismatch: receipt {total_qty} != position {actual}")
+            continue
+        try:
+            raw_target = prior_legs.get(key, {}).get("target") if isinstance(prior_legs, dict) else None
+            if raw_target is not None:
+                target = Decimal(str(raw_target))
+            else:
+                fill_price = Decimal(str(matching[0][1].get("price", 0)))
+                leverage = Decimal(str(targets[key].get("leverage", 1)))
+                target = (Decimal(str(targets[key]["share"]))
+                          * Decimal(str(state.get("initial_tpv", 0))) * leverage / fill_price)
+                if step > 0:
+                    target = (target / step).to_integral_value(rounding="ROUND_FLOOR") * step
+        except Exception:
+            target = Decimal("NaN")
+        if (not target.is_finite() or target <= 0
+                or actual + tolerance < target or actual > target + tolerance):
+            reasons.append(
+                f"{key} preserved position misses target: {actual} vs {target} (step {step})")
+            continue
+        proofs[key] = {"qty": str(actual), "target": str(target), "fees": str(fees),
+                       "execution_ids": identities}
+    return proofs, reasons
+
+
+def _verify_real_result_receipts(base_ticker, result, leg, qty, commission, receipts):
+    fills = result.get("fills")
+    if fills is None:
+        receipt = receipts.get(result.get("execution_id"))
+        try:
+            return (isinstance(receipt, dict)
+                    and receipt.get("type") == leg
+                    and receipt.get("symbol") == f"{base_ticker}_{leg}"
+                    and receipt.get("side") == ("BUY" if leg == "LONG" else "SELL")
+                    and Decimal(str(receipt.get("qty", "NaN"))) == qty
+                    and Decimal(str(receipt.get("commission", "NaN"))) == commission)
+        except Exception:
+            return False
+    if result.get("fills_separately_confirmed") is not True or not isinstance(fills, list) or not fills:
+        return False
+    seen = set()
+    total_qty = total_fee = Decimal(0)
+    for fill in fills:
+        if not isinstance(fill, dict) or fill.get("order_id") is None:
+            return False
+        identity = f"binance:{base_ticker}:{fill.get('order_id')}"
+        if identity in seen:
+            return False
+        seen.add(identity)
+        receipt = receipts.get(identity)
+        try:
+            if (not isinstance(receipt, dict)
+                    or receipt.get("type") != leg
+                    or receipt.get("symbol") != f"{base_ticker}_{leg}"
+                    or receipt.get("side") != ("BUY" if leg == "LONG" else "SELL")
+                    or Decimal(str(receipt.get("qty", "NaN"))) != Decimal(str(fill.get("executed_qty", "NaN")))
+                    or Decimal(str(receipt.get("commission", "NaN"))) != Decimal(str(fill.get("commission", "NaN")))
+                    or Decimal(str(receipt.get("trade_pnl", "NaN"))) != Decimal(str(fill.get("realized_pnl", "NaN")))):
+                return False
+            total_qty += Decimal(str(receipt["qty"]))
+            total_fee += Decimal(str(receipt["commission"]))
+        except Exception:
+            return False
+    try:
+        return total_qty == qty and total_fee == commission
+    except Exception:
+        return False
+
+
+def _share_checkpoint_conflict(state, book, active):
+    """Fail closed unless a durable fill's trail checkpoint proves applied position/CASH."""
+    if not active:
+        return None
+    checkpoint = book.get("share_trail_checkpoint")
+    last_fill = state.get("share_trail_last_fill")
+    receipts = book.get("share_fill_receipts")
+    if not isinstance(receipts, dict):
+        receipts = {}
+    positions = book.get("positions")
+    if not isinstance(positions, dict):
+        positions = {}
+    try:
+        has_position = any(Decimal(str(q)) != 0 for q in positions.values())
+    except Exception:
+        return "share trail wallet positions are invalid"
+    row = book.get("profit_budget")
+    receipt_map = (row.get("receipts")
+                   if isinstance(row, dict) and isinstance(row.get("receipts"), dict) else {})
+    pb_receipts = sorted(
+        key for key, payload in receipt_map.items()
+        if not (isinstance(payload, dict) and payload.get("type") == "VIRTUAL_ORDER"))
+    if checkpoint is None:
+        if last_fill is not None:
+            return "share trail checkpoint missing for a confirmed fill"
+        if has_position and pb_receipts:
+            return "wallet position has no durable share trail checkpoint"
+        return None
+    if not isinstance(checkpoint, dict) or not checkpoint.get("execution_id"):
+        return "invalid share trail checkpoint identity"
+    identity = checkpoint["execution_id"]
+    if identity not in receipts:
+        return "share trail checkpoint has no matching confirmed receipt"
+    if last_fill is not None and last_fill != identity:
+        order = list(receipts)
+        if last_fill not in receipts or order.index(last_fill) > order.index(identity):
+            return "share trail last fill does not match checkpoint"
+    proof = checkpoint.get("applied")
+    if not isinstance(proof, dict):
+        return "share trail checkpoint lacks applied position/cash proof"
+    expected_positions = {key: str(value) for key, value in positions.items()}
+    proof_receipts = proof.get("receipts")
+    if (not isinstance(proof_receipts, list) or not proof_receipts
+            or any(not isinstance(key, str) or not key for key in proof_receipts)
+            or len(proof_receipts) != len(set(proof_receipts))
+            or sorted(proof_receipts) != pb_receipts):
+        return "share trail checkpoint receipts missing from profit budget"
+    expected_records = {key: receipt_map[key] for key in pb_receipts}
+    if proof.get("receipt_records") != expected_records:
+        return "share trail checkpoint receipt records do not match profit budget"
+    if not isinstance(proof.get("share_receipts"), dict) or proof.get("share_receipts") != receipts:
+        return "share trail share receipt payloads do not match applied proof"
+    if (proof.get("positions") != expected_positions
+            or proof.get("balance") != str(book.get("balance"))):
+        return "share trail checkpoint does not match wallet position/cash"
+    return None
+
+
+def _review_real_initial_build(base_ticker, targets, actions, results, wallet, step_sizes,
+                               price, residual, preserved_proofs=None):
+    """Fail closed unless confirmed REAL fills meet fee/CASH/step-quantized leg targets."""
+    reasons, missing, legs, confirmed = [], [], {}, {}
+    preserved_proofs = preserved_proofs or {}
+    step = Decimal(str(step_sizes.get(base_ticker, 0) if step_sizes else 0))
+    price_dec = Decimal(str(price))
+    if not step.is_finite() or step < 0 or not price_dec.is_finite() or price_dec <= 0:
+        return {"status": "reconcile", "missing": [], "reasons": ["invalid initial build price/step"],
+                "legs": {}, "fees": "0", "residual_cash": str(residual), "step": str(step)}
+    if len(results) != len(actions):
+        reasons.append("execution result count differs from approved actions")
+    fees = Decimal(0)
+    for index, action in enumerate(actions):
+        key = action.get("key") if isinstance(action, dict) else None
+        if key not in ("BASE_LONG", "BASE_SHORT") or float(targets.get(key, {}).get("share", 0)) <= 0:
+            continue
+        result = results[index] if index < len(results) and isinstance(results[index], dict) else {}
+        status = result.get("status")
+        leg = key.split("_")[-1]
+        if status in ("SUCCESS", "SUCCESS_LIMIT", "SUCCESS_FALLBACK"):
+            try:
+                qty = Decimal(str(result.get("qty", 0)))
+                fill_price = Decimal(str(result.get("price", 0)))
+                commission = Decimal(str(result.get("commission", 0)))
+            except Exception:
+                reasons.append(f"{key} execution facts unreadable")
+                continue
+            if (result.get("execution_pending") or result.get("cash_bound_breach")
+                    or result.get("financials_confirmed") is not True
+                    or result.get("reduce_only") is not False
+                    or result.get("type") != leg
+                    or result.get("symbol") != f"{base_ticker}_{leg}"
+                    or result.get("side") != ("BUY" if leg == "LONG" else "SELL")
+                    or not result.get("execution_id")
+                    or not qty.is_finite() or qty <= 0
+                    or not fill_price.is_finite() or fill_price <= 0
+                    or not commission.is_finite() or commission < 0):
+                reasons.append(f"{key} confirmed execution or fee facts missing")
+                continue
+            receipts = profit_budget.ledger(wallet)["receipts"]
+            receipt_ok = _verify_real_result_receipts(
+                base_ticker, result, leg, qty, commission, receipts)
+            if not receipt_ok:
+                reasons.append(f"{key} durable receipt missing or mismatched")
+                continue
+            fees += commission
+            confirmed[key] = qty
+        elif status not in ("NO_ORDER", "SKIPPED"):
+            reasons.append(f"{key} execution status unverified: {status}")
+    tolerance = step if step > 0 else Decimal(0)
+    for leg in ("LONG", "SHORT"):
+        key = f"BASE_{leg}"
+        if float(targets.get(key, {}).get("share", 0)) <= 0:
+            continue
+        side_key = f"{base_ticker}_{leg}"
+        try:
+            actual = Decimal(str(wallet.get("positions", {}).get(side_key, 0)))
+        except Exception:
+            actual = Decimal("NaN")
+        action = next((a for a in actions if isinstance(a, dict) and a.get("key") == key), None)
+        if action is None:
+            proof = preserved_proofs.get(key)
+            if proof is None:
+                target = Decimal(0)
+                reasons.append(f"{key} missing from approved initial build actions")
+            else:
+                try:
+                    target = Decimal(str(proof.get("target")))
+                    proven_qty = Decimal(str(proof.get("qty")))
+                except Exception:
+                    target = Decimal("NaN")
+                    proven_qty = Decimal("NaN")
+                legs[key] = {"position": str(actual), "target": str(target),
+                             "confirmed_qty": str(proven_qty), "step": str(step),
+                             "preserved": True}
+                if not target.is_finite() or target <= 0:
+                    reasons.append(f"{key} preserved target invalid")
+                elif not proven_qty.is_finite() or actual != proven_qty:
+                    reasons.append(f"{key} preserved position differs from durable receipt qty")
+                elif actual + tolerance < target or actual > target + tolerance:
+                    reasons.append(
+                        f"{key} preserved position misses target: {actual} vs {target} (step {step})")
+                continue
+        else:
+            try:
+                target = abs(Decimal(str(action.get("diff_usdt", 0)))) / price_dec
+                if step > 0:
+                    target = (target / step).to_integral_value(rounding="ROUND_FLOOR") * step
+            except Exception:
+                target = Decimal(0)
+        legs[key] = {"position": str(actual), "target": str(target),
+                     "confirmed_qty": str(confirmed.get(key, Decimal(0))), "step": str(step)}
+        if not actual.is_finite() or actual < 0 or not target.is_finite() or target <= 0:
+            reasons.append(f"{key} position or target invalid")
+            continue
+        if actual <= 0:
+            missing.append(key)
+            continue
+        if key not in confirmed:
+            reasons.append(f"{key} has a position without a confirmed fill")
+            continue
+        if actual + tolerance < target:
+            reasons.append(f"{key} below fee/step target: {actual} < {target} (step {step})")
+        elif actual > target + tolerance:
+            reasons.append(f"{key} above target: {actual} > {target} (step {step})")
+    try:
+        residual_dec = Decimal(str(residual))
+        balance = Decimal(str(wallet.get("balance", 0)))
+    except Exception:
+        residual_dec = Decimal("NaN")
+        balance = Decimal("NaN")
+    if not residual_dec.is_finite() or not balance.is_finite() or balance < 0:
+        reasons.append("CASH or wallet balance invalid after initial build")
+    if wallet.get("unsettled_cash_loss"):
+        reasons.append("unsettled CASH loss remains after initial build")
+    return {"status": "reconcile" if reasons else ("pending" if missing else "complete"),
+            "missing": missing, "reasons": reasons, "legs": legs,
+            "fees": str(fees), "residual_cash": str(residual_dec),
+            "step": str(step), "price": str(price_dec)}
 
 
 # A FUSE verdict must not rest on a book snapshot older than this
@@ -569,6 +926,18 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
         logger.warning(f"Persisted cooldown blocks launch: {base_ticker}")
         return
 
+    if not paper_mode:
+        _peek_wallet = safe_load_json_sync(paper_state_file_path, {})
+        _fresh_worker = (not _real_has_open_positions(_peek_wallet)
+                         and not state.get("live_funding")
+                         and not state.get("rebalance_inflight")
+                         and not state.get("startup_blocked")
+                         and not state.get("trailing_stop_triggered")
+                         and not state.get("status"))
+        if _fresh_worker:
+            # Direct fresh --real had no supervisor preflight; refuse before WAL/mutation.
+            require_bounded_real_execution(connector, base_ticker, config)
+
     if configured_cash_reserve:
         funded_baseline = float(state.get("initial_tpv", 0))
         if not math.isfinite(funded_baseline) or funded_baseline < 0:
@@ -665,6 +1034,17 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
         state["startup_block_reason"] = str(error)
         await save_json(state_file_path, state)
         raise
+
+    _checkpoint_conflict = _share_checkpoint_conflict(
+        state, paper_state, paper_mode or trail_distance > 0)
+    if _checkpoint_conflict:
+        state["startup_blocked"] = True
+        state["startup_block_reason"] = _checkpoint_conflict
+        await save_json(state_file_path, state)
+        logger.critical(f"🚨 Share trail accounting requires reconciliation: {_checkpoint_conflict}")
+        await self_kill_pm2(base_ticker, paper_mode)
+        while True:
+            await asyncio.sleep(86400)
 
     # Launch contract: after WAL recovery the expected live pair must be usable.
     # A lost, corrupt or mismatched pair blocks trading instead of degrading into
@@ -1077,6 +1457,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
             state_dirty = False
             paper_state_dirty = False
             any_success = False
+            real_positions_verified = False
             try:
                 if state.get("startup_blocked") or state.get("status") in ("portfolio_default", "modeled_liquidation", "reconciliation_required"):
                     logger.critical("Unreconciled execution: trading remains blocked")
@@ -1291,6 +1672,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                         state.update(startup_blocked=True, startup_block_reason=str(error))
                         await save_json(state_file_path, state)
                         raise
+                    real_positions_verified = True
                     if any(
                         abs(float(paper_state["positions"].get(f"{base_ticker}_{side}", 0))) > 1e-10
                         and abs(float(raw_positions.get(f"{base_ticker}_{side}", {}).get("qty", 0))) < 1e-10
@@ -1573,6 +1955,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
 
                 # Direct synchronous call to PortfolioCalculator to reduce latency
                 initial_build_pending = state.get("initial_build_pending")
+                preserved_initial_proofs = {}
                 ignore_limits = (
                     abs(positions.get(f"{base_ticker}_LONG", 0)) + abs(positions.get(f"{base_ticker}_SHORT", 0)) == 0
                     or bool(initial_build_pending)
@@ -1729,6 +2112,29 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                 logger.info(h_msg)
 
                 # Логика ребалансировки
+                real_bounded = real_owner_ok = True
+                real_allow_increase = real_allow_reduction = True
+                real_guard_reason = ""
+                if not paper_mode:
+                    try:
+                        require_bounded_real_execution(connector, base_ticker, current_config)
+                    except ValueError as error:
+                        real_bounded = False
+                        real_guard_reason = str(error)
+                    real_owner_ok, owner_reason = _real_owner_and_snapshot_confirmed(
+                        allocation_root, connector, base_ticker, state, paper_state)
+                    real_allow_increase = bool(
+                        real_bounded and real_owner_ok and real_positions_verified)
+                    real_allow_reduction = bool(
+                        real_bounded and real_owner_ok and real_positions_verified)
+                    if not real_owner_ok and not real_guard_reason:
+                        real_guard_reason = owner_reason
+                    if not real_allow_increase:
+                        logger.warning(
+                            "REAL execution guard: exposure increases blocked "
+                            "(bounded=%s owner_confirmed=%s positions_reconciled=%s%s)",
+                            real_bounded, real_owner_ok, real_positions_verified,
+                            f": {real_guard_reason}" if real_guard_reason else "")
                 valid_actions = []
                 fused_actions = []
                 if actions:
@@ -1751,6 +2157,24 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                     delta_bias = calc.nav_bias_side(targets, delta_threshold)
                     preferred = ("BASE_" + state["rebalance_preferred_side"]) if state.get("rebalance_preferred_side") else None
                     fused_actions = select_tick_actions(fused_actions, initial_build, preferred, delta_bias_side=delta_bias)
+                    if not paper_mode:
+                        allowed_actions, blocked_actions = [], []
+                        for action in fused_actions:
+                            if action.get("type") == "VIRTUAL_ORDER":
+                                allowed_actions.append(action)
+                            elif action.get("is_reduction"):
+                                (allowed_actions if real_allow_reduction
+                                 else blocked_actions).append(action)
+                            else:
+                                (allowed_actions if real_allow_increase
+                                 else blocked_actions).append(action)
+                        if blocked_actions:
+                            logger.warning(
+                                "REAL execution prohibition blocked %s: bounded=%s "
+                                "owner_confirmed=%s positions_reconciled=%s",
+                                [a.get("key", a.get("symbol")) for a in blocked_actions],
+                                real_bounded, real_owner_ok, real_positions_verified)
+                        fused_actions = allowed_actions
                     if fused_actions:
                         for action in fused_actions:
                             logger.debug(
@@ -1758,6 +2182,49 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                 f"trigger={action.get('trigger', 'unknown')} "
                                 f"requested_notional={abs(action['diff_usdt']):.2f} USDT"
                             )
+
+                        if not paper_mode and initial_build_pending:
+                            order_reasons = []
+                            try:
+                                ordinary = await connector.get_open_orders()
+                                if not isinstance(ordinary, list) or ordinary:
+                                    order_reasons.append("ordinary orders not empty or unverified")
+                            except Exception as error:
+                                order_reasons.append(f"ordinary orders unavailable: {error}")
+                            conditional_lookup = getattr(connector, "get_conditional_orders", None)
+                            if not callable(conditional_lookup):
+                                order_reasons.append("conditional order lookup unavailable")
+                            else:
+                                try:
+                                    conditional = await conditional_lookup()
+                                    if not isinstance(conditional, list) or conditional:
+                                        order_reasons.append("conditional orders not empty or unverified")
+                                except Exception as error:
+                                    order_reasons.append(f"conditional orders unavailable: {error}")
+                            if order_reasons:
+                                state["startup_blocked"] = True
+                                state["startup_block_reason"] = (
+                                    "Initial build retry requires reconciliation: "
+                                    + "; ".join(order_reasons))
+                                state["initial_build_retry_review"] = {
+                                    "status": "reconcile", "reasons": order_reasons}
+                                state_dirty = True
+                                await save_json(state_file_path, state)
+                                logger.critical(state["startup_block_reason"])
+                                continue
+                            preserved_initial_proofs, proof_reasons = _verify_preserved_initial_build_receipts(
+                                base_ticker, targets, paper_state, step_sizes, state)
+                            if proof_reasons:
+                                state["startup_blocked"] = True
+                                state["startup_block_reason"] = (
+                                    "Initial build retry requires reconciliation: "
+                                    + "; ".join(proof_reasons))
+                                state["initial_build_retry_review"] = {
+                                    "status": "reconcile", "reasons": proof_reasons}
+                                state_dirty = True
+                                await save_json(state_file_path, state)
+                                logger.critical(state["startup_block_reason"])
+                                continue
 
                         # Predictive Circuit Breaker: check margin ratio before submitting new live expansions
                         if not paper_mode and margin_critical > 0:
@@ -1791,11 +2258,65 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                             await save_json(state_file_path, state)
                         exec_results = await executor.execute_actions(
                             fused_actions, price, paper_mode, dict(portfolio_cfg, min_notional_usdt=active_min_notional),
-                            step_sizes, paper_state, **budget_args
+                            step_sizes, paper_state, **budget_args,
+                            **({} if paper_mode else {
+                                "real_increase_allowed": real_allow_increase,
+                                "real_reduction_allowed": real_allow_reduction,
+                            })
                         )
                         if not paper_mode:
                             state["rebalance_inflight"]["results"] = json.loads(json.dumps(exec_results, default=str))
                             await save_json(state_file_path, state)
+                            if initial_build:
+                                existing_ids = set(profit_budget.ledger(paper_state)["receipts"])
+                                batch_ids = set()
+                                duplicate_id = None
+                                checkpoint_id = (paper_state.get("share_trail_checkpoint") or {}).get("execution_id")
+                                for result in exec_results:
+                                    if result.get("status") in ("SUCCESS", "SUCCESS_LIMIT", "SUCCESS_FALLBACK"):
+                                        identity = result.get("execution_id")
+                                        fills = result.get("fills")
+                                        if result.get("fills_separately_confirmed") is True and isinstance(fills, list) and fills:
+                                            base = str(result.get("symbol", "")).split("_")[0] or base_ticker
+                                            identities = []
+                                            for fill in fills:
+                                                if not isinstance(fill, dict) or fill.get("order_id") is None:
+                                                    duplicate_id = "<missing>"
+                                                    break
+                                                leg_id = f"binance:{base}:{fill.get('order_id')}"
+                                                if leg_id in identities:
+                                                    duplicate_id = leg_id
+                                                    break
+                                                identities.append(leg_id)
+                                            if duplicate_id is None:
+                                                if (not isinstance(identity, str) or not identity
+                                                        or any(leg_id in batch_ids for leg_id in identities)
+                                                        or (all(leg_id in existing_ids for leg_id in identities)
+                                                            and checkpoint_id == identity)):
+                                                    duplicate_id = identity or "<missing>"
+                                                else:
+                                                    batch_ids.update(identities)
+                                                    batch_ids.add(identity)
+                                        else:
+                                            if (not isinstance(identity, str) or not identity
+                                                    or identity in existing_ids or identity in batch_ids):
+                                                duplicate_id = identity or "<missing>"
+                                            else:
+                                                batch_ids.add(identity)
+                                        if duplicate_id is not None:
+                                            break
+                                if duplicate_id is not None:
+                                    state["startup_blocked"] = True
+                                    state["startup_block_reason"] = (
+                                        "Duplicate or missing execution identity requires reconciliation: "
+                                        f"{duplicate_id}")
+                                    state["initial_build_retry_review"] = {
+                                        "status": "reconcile",
+                                        "reasons": [state["startup_block_reason"]]}
+                                    state_dirty = True
+                                    await save_json(state_file_path, state)
+                                    logger.critical(state["startup_block_reason"])
+                                    continue
 
                         any_success = False
                         # 2. Update core states (Virtual Quantity, Paper Positions/Balance)
@@ -1854,22 +2375,22 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                     logger.warning(f"⚠️ Skip state update for {key} because executed qty is {qty}")
                                     continue
 
-                                if trail_state is not None or paper_mode:
+                                share_checked = trail_state is not None or paper_mode
+                                share_new = True
+                                checkpoint_applied = False
+                                if share_checked:
                                     try:
-                                        is_new_fill = share_trail.fill_receipt(paper_state, res)
+                                        share_new = share_trail.fill_receipt(paper_state, res)
                                     except ValueError:
                                         state["startup_blocked"] = True
-                                        state["share_trail_unreconciled_results"] = exec_results
+                                        state["share_trail_unreconciled_results"] = json.loads(
+                                            json.dumps(exec_results, default=str))
                                         await save_json(state_file_path, state)
                                         raise
-                                    if not is_new_fill:
-                                        logger.info("Duplicate confirmed fill ignored before position/cash update")
-                                        continue
-                                any_success = True
-
-                                if not initial_build and pos_side in ("LONG", "SHORT"):
-                                    state["rebalance_preferred_side"] = "SHORT" if pos_side == "LONG" else "LONG"
-                                    state_dirty = True
+                                    checkpoint = paper_state.get("share_trail_checkpoint")
+                                    checkpoint_applied = (
+                                        not share_new and isinstance(checkpoint, dict)
+                                        and checkpoint.get("execution_id") == res.get("execution_id"))
 
                                 trade_pnl = Decimal(str(res.get("trade_pnl", 0.0)))
                                 commission = Decimal(str(res.get("commission", 0.0)))
@@ -1895,10 +2416,34 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                                                  or (pos_side == "SHORT" and side == "BUY"))):
                                     raise ValueError("Invalid PAPER fill quantity or identity")
 
-                                if not profit_budget.record_fill(paper_state, res,
-                                        targets[f"BASE_{pos_side}"]["leverage"], initial_build,
-                                        require_confirmed=not paper_mode):
+                                # Reconcile per-order receipts before share_trail duplicate check can skip them.
+                                try:
+                                    pb_new = profit_budget.record_fill(
+                                        paper_state, res, targets[f"BASE_{pos_side}"]["leverage"],
+                                        initial_build, require_confirmed=not paper_mode)
+                                except ValueError:
+                                    state["startup_blocked"] = True
+                                    state["rebalance_unreconciled_results"] = json.loads(
+                                        json.dumps(exec_results, default=str))
+                                    await save_json(state_file_path, state)
+                                    raise
+                                if not share_checked and not pb_new:
+                                    logger.info("Duplicate confirmed fill ignored before position/cash update")
                                     continue
+                                if checkpoint_applied and not pb_new:
+                                    logger.info("Duplicate confirmed fill ignored before position/cash update")
+                                    continue
+                                if checkpoint_applied and pb_new:
+                                    paper_state_dirty = True
+                                    any_success = True
+                                    logger.warning(
+                                        "Confirmed fill receipts repaired after prior checkpoint; position/cash unchanged")
+                                    continue
+
+                                any_success = True
+                                if not initial_build and pos_side in ("LONG", "SHORT"):
+                                    state["rebalance_preferred_side"] = "SHORT" if pos_side == "LONG" else "LONG"
+                                    state_dirty = True
 
                                 # Расчет средней цены входа (только при увеличении позиции)
                                 if not reduce_only and state["cash_block_attempts"].pop(f"BASE_{pos_side}", None):
@@ -1955,6 +2500,23 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                         "spec": state["share_trail_spec"],
                                         "trail": share_trail.load_state(trail_state),
                                         "execution_id": res["execution_id"],
+                                        "applied": {
+                                            "positions": {key: str(value) for key, value in
+                                                          paper_state["positions"].items()},
+                                            "balance": str(paper_state["balance"]),
+                                            "receipts": sorted(
+                                                key for key, payload in
+                                                profit_budget.ledger(paper_state)["receipts"].items()
+                                                if not (isinstance(payload, dict)
+                                                        and payload.get("type") == "VIRTUAL_ORDER")),
+                                            "receipt_records": {
+                                                key: payload for key, payload in
+                                                profit_budget.ledger(paper_state)["receipts"].items()
+                                                if not (isinstance(payload, dict)
+                                                        and payload.get("type") == "VIRTUAL_ORDER")},
+                                            "share_receipts": json.loads(json.dumps(
+                                                paper_state.get("share_fill_receipts", {}), default=str)),
+                                        },
                                     }
                                     state["share_trail_last_fill"] = res["execution_id"]
                                     await save_json(paper_state_file_path, paper_state)
@@ -2007,11 +2569,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                 for result in exec_results))
                             if uncertain:
                                 state["startup_blocked"] = True
-                            else:
-                                state.pop("rebalance_inflight", None)
-                                state.pop("startup_blocked", None)
-                            await save_json(state_file_path, state)
-                            if uncertain:
+                                await save_json(state_file_path, state)
                                 logger.critical("Uncertain market execution: facts saved; reconciliation required")
                                 continue
 
@@ -2042,6 +2600,22 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                     f"{base_ticker}_{key.split('_')[-1]}", 0
                                 ))) <= 1e-12
                             ]
+                            initial_review = None
+                            if not paper_mode and initial_build:
+                                initial_review = _review_real_initial_build(
+                                    base_ticker, targets, fused_actions, exec_results,
+                                    paper_state, step_sizes, price, residual,
+                                    preserved_proofs=preserved_initial_proofs)
+                                state["initial_build_review"] = initial_review
+                                if initial_review["status"] == "reconcile":
+                                    state["startup_blocked"] = True
+                                    state["startup_block_reason"] = (
+                                        "Initial build requires reconciliation: "
+                                        + "; ".join(initial_review["reasons"]))
+                                    state_dirty = True
+                                    await save_json(state_file_path, state)
+                                    logger.critical(state["startup_block_reason"])
+                                    continue
                             if residual < 0:
                                 state["initial_build_pending"] = None
                                 state["cash_invariant_violation"] = {
@@ -2078,6 +2652,9 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                     "attempts": int((state.get("initial_build_pending") or {}).get("attempts", 0)) + 1,
                                 }
                                 state_dirty = True
+                                if not paper_mode:
+                                    state.pop("rebalance_inflight", None)
+                                    state.pop("startup_blocked", None)
                                 await save_json(state_file_path, state)
                                 await save_json(paper_state_file_path, paper_state)
                                 logger.warning(
@@ -2090,6 +2667,12 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                 state["virt_debt"] = json_decimal(post_virt + residual)
                                 state_dirty = True
                                 logger.info(f"Initial residual {float(residual):.8f} USDT moved to VIRTUAL")
+
+                        if not paper_mode:
+                            # Keep inflight/blocked until the initial-build decision is durable.
+                            state.pop("rebalance_inflight", None)
+                            state.pop("startup_blocked", None)
+                            state_dirty = True
 
                         if any_success:
                             if not ignore_limits:
@@ -2480,6 +3063,13 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                     state["startup_blocked"] = True
                     state["startup_block_reason"] = str(e)
                     await save_json(state_file_path, state)
+                elif not paper_mode and state.get("initial_build_pending"):
+                    state["startup_blocked"] = True
+                    state["startup_block_reason"] = (
+                        f"Initial build retry requires reconciliation: {e}")
+                    state["initial_build_retry_review"] = {
+                        "status": "reconcile", "reasons": [str(e)]}
+                    await save_json(state_file_path, state)
                 logger.error(f"Error in cycle: {e}")
                 await asyncio.sleep(10)
             await asyncio.sleep(check_interval)
@@ -2487,7 +3077,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
     finally:
         await notifier.close()
 
-async def emergency_stop(connector: BinanceConnector, config_path: str, state_file_path: str, paper_state_file_path: str, logger: logging.Logger, ticker_override: str = None, paper_mode: bool = False, close_only: bool = False, decision_price=None):
+async def emergency_stop(connector: BinanceConnector, config_path: str, state_file_path: str, paper_state_file_path: str, logger: logging.Logger, ticker_override: str = None, paper_mode: bool = False, close_only: bool = False, decision_price=None, expected_owner_id=None, expected_account_key=None, expected_config_sha256=None):
     config = safe_load_json_sync(config_path, {})
 
     base_ticker = ticker_override if ticker_override else config.get("base_ticker", "BTCUSDT")
@@ -2531,17 +3121,31 @@ async def emergency_stop(connector: BinanceConnector, config_path: str, state_fi
         logger.info(f"PAPER CLOSE committed: {base_ticker} equity={equity:.8f} net={state['last_profit']:.8f}; opening and ATH retained")
         return
 
-    from core.live_close import close_live_wallet
+    from core.live_close import close_live_wallet, verify_real_close_binding
     from core.funding import load_funding_state, save_funding_boundary
+    if expected_config_sha256:
+        import hashlib
+        try:
+            config_digest = hashlib.sha256(Path(config_path).read_bytes()).hexdigest()
+        except OSError as error:
+            raise ValueError(f"REAL close refused: config unavailable: {error}") from error
+        if config_digest != expected_config_sha256:
+            raise ValueError("REAL close refused: config changed after preflight")
     state = await load_json(state_file_path, {})
     wallet = await load_json(paper_state_file_path, {})
     if not state or not wallet or not state.get("started_at"):
         raise ValueError("REAL stop requires an identified strategy/wallet pair")
+    verify_real_close_binding(Path(state_file_path).resolve().parent.parent, base_ticker,
+                              state, wallet, connector,
+                              expected_owner_id=expected_owner_id,
+                              expected_account_key=expected_account_key)
     exchange_info = await connector.get_exchange_info()
     steps = {row["symbol"]: float(f["stepSize"]) for row in exchange_info["symbols"]
              for f in row["filters"] if f["filterType"] == "LOT_SIZE"}
     await close_live_wallet(connector, state, wallet, base_ticker, portfolio_cfg["targets"],
-                            steps, state_file_path, paper_state_file_path, "emergency_stop", config_path)
+                            steps, state_file_path, paper_state_file_path, "emergency_stop", config_path,
+                            expected_owner_id=expected_owner_id,
+                            expected_account_key=expected_account_key)
     state["trailing_stop_triggered"] = True
     state["share_trail"] = share_trail.fresh_state()
     journal, halt = load_funding_state(state, config_path=config_path)
@@ -2591,6 +3195,12 @@ if __name__ == "__main__":
     parser.add_argument("--expect-live-snapshot", action="store_true",
                         help="Require a usable live snapshot pair; block startup when it is lost, corrupt or mismatched")
     parser.add_argument("--paper-runtime-root", help="Existing PAPER runtime directory for isolated source")
+    parser.add_argument("--expected-owner-id", default=None,
+                        help="Expected active REAL owner id for a bound --stop --real")
+    parser.add_argument("--expected-account-key", default=None,
+                        help="Expected REAL owner account hash for a bound --stop --real")
+    parser.add_argument("--expected-config-sha256", default=None,
+                        help="Expected config file digest captured before a REAL stop preflight")
     args = parser.parse_args()
     if args.paper_runtime_root is not None:
         import atexit
@@ -2616,6 +3226,14 @@ if __name__ == "__main__":
         return safe_load_json_sync(args.config, {})
 
     cfg = get_initial_cfg()
+    if args.stop and args.real and args.expected_config_sha256:
+        import hashlib
+        try:
+            actual_config_digest = hashlib.sha256(Path(args.config).read_bytes()).hexdigest()
+        except OSError as error:
+            raise ValueError(f"REAL close refused: config unavailable: {error}") from error
+        if actual_config_digest != args.expected_config_sha256:
+            raise ValueError("REAL close refused: config changed after preflight")
     base_ticker = args.ticker if args.ticker else cfg.get("base_ticker", "BTCUSDT")
     
     # Paper mode logic:
@@ -2687,6 +3305,15 @@ if __name__ == "__main__":
         while True:
             time.sleep(86400)
 
+    pre_wallet = safe_load_json_sync(instance_paper_state_file, {})
+    if not args.stop and not is_paper_instance and not _real_has_open_positions(pre_wallet):
+        try:
+            guard_connector = BinanceConnector(api_key=api_key, secret_key=secret_key, testnet=cfg.get("testnet", True))
+            require_bounded_real_execution(guard_connector, base_ticker, cfg)
+        except ValueError as error:
+            logger.critical(str(error))
+            sys.exit(1)
+
     if os.environ.get("MOCK_MODE") == "1":
         from connector import BinanceConnectorMock
         connector = BinanceConnectorMock()
@@ -2705,6 +3332,16 @@ if __name__ == "__main__":
             logger.critical(f"Failed to initialize BinanceConnector after 5 attempts: {e}")
             exit(1)
 
+    if args.stop and not is_paper_instance:
+        from core.live_close import verify_real_close_binding
+        close_state = safe_load_json_sync(instance_state_file, {})
+        close_wallet = safe_load_json_sync(instance_paper_state_file, {})
+        verify_real_close_binding(
+            Path(instance_state_file).resolve().parent.parent, base_ticker,
+            close_state, close_wallet, connector,
+            expected_owner_id=args.expected_owner_id,
+            expected_account_key=args.expected_account_key)
+
     from contextlib import nullcontext
     from filelock import FileLock
     from tempfile import gettempdir
@@ -2714,7 +3351,12 @@ if __name__ == "__main__":
     with execution_guard:
         if args.stop:
             should_wipe = args.wipe
-            asyncio.run(emergency_stop(connector, args.config, instance_state_file, instance_paper_state_file, logger, ticker_override=base_ticker, paper_mode=is_paper_instance, close_only=(not should_wipe)))
+            asyncio.run(emergency_stop(connector, args.config, instance_state_file, instance_paper_state_file, logger,
+                                       ticker_override=base_ticker, paper_mode=is_paper_instance,
+                                       close_only=(not should_wipe),
+                                       expected_owner_id=args.expected_owner_id,
+                                       expected_account_key=args.expected_account_key,
+                                       expected_config_sha256=args.expected_config_sha256))
         else:
             logger.info(f"State files: {instance_state_file}, {instance_paper_state_file}; mode={'PAPER' if is_paper_instance else 'REAL'}")
             asyncio.run(rebalance_loop(connector, args.config, instance_state_file, instance_paper_state_file, logger, ticker_override=base_ticker, paper_mode_override=is_paper_instance, expect_live_snapshot=args.expect_live_snapshot))

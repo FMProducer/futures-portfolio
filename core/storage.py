@@ -145,6 +145,11 @@ def update_json_sync(path, update):
         return result
 
 
+async def update_json(path, update):
+    """Async locked read-modify-write; update must mutate data in place or raise."""
+    return await asyncio.to_thread(update_json_sync, path, update)
+
+
 def safe_save_json_sync(path: str, data: Dict[str, Any]) -> None:
     if isinstance(data, dict) and "portfolios" in data:
         with FileLock(os.path.abspath(path) + ".lock"):

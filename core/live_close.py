@@ -2,12 +2,45 @@
 
 from copy import deepcopy
 from decimal import Decimal
+from pathlib import Path
 from uuid import uuid4
 
 from core import profit_budget, share_trail
 from core.executor import PortfolioExecutor
 from core import funding
 from core.paper_close import book_unsettled_cash_loss, settled_wallet_balance, settle_terminal_loss, terminal_equity
+
+
+def verify_real_close_binding(root, ticker, state, wallet, connector, *,
+                              expected_owner_id=None, expected_account_key=None):
+    from core import real_allocation
+    root = Path(root)
+    owner = real_allocation.active_owner(root)
+    if not isinstance(owner, dict) or owner.get("ticker") != ticker or not owner.get("id"):
+        raise ValueError("REAL close binding refused: active owner missing or mismatched")
+    if expected_owner_id is not None and owner.get("id") != expected_owner_id:
+        raise ValueError("REAL close binding refused: owner id changed")
+    if not isinstance(state, dict) or not isinstance(wallet, dict):
+        raise ValueError("REAL close binding refused: snapshots missing")
+    if state.get("base_ticker") != ticker or wallet.get("base_ticker") != ticker:
+        raise ValueError("REAL close binding refused: snapshot ticker mismatch")
+    source = state.get("live_funding") if isinstance(state.get("live_funding"), dict) else {}
+    if (source.get("symbol") != ticker or type(source.get("snapshot_ms")) is not int
+            or source.get("snapshot_ms", 0) <= 0
+            or wallet.get("live_funding_snapshot") != {"symbol": ticker,
+                                                       "snapshot_ms": source.get("snapshot_ms")}):
+        raise ValueError("REAL close binding refused: snapshot markers mismatch")
+    if source.get("allocation") != owner:
+        raise ValueError("REAL close binding refused: owner allocation does not match state")
+    try:
+        key = real_allocation.account_key(connector)
+    except Exception as error:
+        raise ValueError(f"REAL close binding refused: account identity failed: {error}") from error
+    if expected_account_key is not None and key != expected_account_key:
+        raise ValueError("REAL close binding refused: account key changed")
+    if owner.get("account_key") != key:
+        raise ValueError("REAL close binding refused: connector account does not match owner")
+    return owner
 
 
 def reconcile_positions(wallet, actual, ticker):
@@ -20,10 +53,18 @@ def reconcile_positions(wallet, actual, ticker):
 
 
 async def close_live_wallet(connector, state, wallet, ticker, targets, step_sizes,
-                            strategy_path, wallet_path, reason, config_path=None):
+                            strategy_path, wallet_path, reason, config_path=None, *,
+                            expected_owner_id=None, expected_account_key=None):
+    root = Path(strategy_path).resolve().parent.parent
+    verify_real_close_binding(root, ticker, state, wallet, connector,
+                              expected_owner_id=expected_owner_id,
+                              expected_account_key=expected_account_key)
     if state.get("live_close", {}).get("status") == "pending":
         raise ValueError("Pending REAL close requires exchange reconciliation before resubmission")
     actual = await connector.get_positions()
+    verify_real_close_binding(root, ticker, state, wallet, connector,
+                              expected_owner_id=expected_owner_id,
+                              expected_account_key=expected_account_key)
     reconcile_positions(wallet, actual, ticker)
     orders = []
     for leg in ("LONG", "SHORT"):
@@ -59,7 +100,6 @@ async def close_live_wallet(connector, state, wallet, ticker, targets, step_size
     raw_opening = settled_wallet_balance(wallet)
     if config_path and (state.get("live_funding") or {}).get("allocation"):
         try:
-            from pathlib import Path
             from core.real_allocation import account_key, reconcile
             opening = await connector.get_usdt_account()
             reconcile(Path(strategy_path).resolve().parent.parent, state["live_funding"], state,
@@ -79,6 +119,9 @@ async def close_live_wallet(connector, state, wallet, ticker, targets, step_size
     executor = PortfolioExecutor(connector)
     config = {"targets": targets, "limit_order_enabled": False, "min_notional_usdt": 0}
     for order in orders:
+        verify_real_close_binding(root, ticker, state, wallet, connector,
+                                  expected_owner_id=expected_owner_id,
+                                  expected_account_key=expected_account_key)
         action = dict(order, diff_usdt=-float(Decimal(order["qty"]) * price))
         result = await executor._execute_single_action(action, float(price), False, config,
                                                         step_sizes, wallet, {ticker: price})

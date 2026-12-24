@@ -16,6 +16,38 @@ from core import profit_budget
 
 logger = logging.getLogger(__name__)
 
+REAL_BOUNDED_IOC_METHODS = (
+    "ioc_commission_bound", "place_fee_bounded_ioc_order", "place_ioc_order",
+    "short_ioc_price_cap", "place_price_and_fee_bounded_short_ioc",
+)
+
+
+def require_bounded_real_execution(connector, ticker, config=None):
+    """Fail closed before any REAL registration, allocation, WAL or worker process start."""
+    missing = [name for name in REAL_BOUNDED_IOC_METHODS
+               if not callable(getattr(type(connector), name, None))]
+    if missing:
+        raise ValueError(
+            "REAL launch refused before registration/allocation/process start: "
+            "unconfirmed SHORT execution price cap or commission upper bound; "
+            "missing adapter capabilities: " + ", ".join(missing))
+    targets_ok = False
+    try:
+        portfolios = (config or {}).get("portfolios")
+        if isinstance(portfolios, list) and portfolios and isinstance(portfolios[0], dict):
+            targets = portfolios[0].get("targets")
+            targets_ok = isinstance(targets, dict) and all(
+                isinstance(targets.get(key), dict)
+                and float(targets[key].get("share", 0) or 0) > 0
+                for key in ("BASE_LONG", "BASE_SHORT"))
+    except (TypeError, ValueError):
+        targets_ok = False
+    if not targets_ok:
+        raise ValueError(
+            "REAL launch refused before registration/allocation/process start: "
+            "initial LONG+SHORT pair targets are required")
+    return True
+
 # Set decimal precision and rounding mode globally for financial calculations
 getcontext().prec = 28
 getcontext().rounding = ROUND_HALF_EVEN
@@ -32,6 +64,165 @@ def financials_confirmed(trades, executed_qty):
             for t in trades)
     except (KeyError, ValueError, TypeError, InvalidOperation):
         return False
+
+def validate_limit_terminal_status(status, *, order_id, symbol, side, position_side,
+                                   qty, previous_filled=Decimal('0')):
+    if not isinstance(status, dict):
+        return None, "status is not an object"
+    status_name = status.get("status")
+    if status_name not in {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH"}:
+        return None, f"non-terminal or unknown status {status_name!r}"
+    if (order_id is None or status.get("orderId") is None
+            or str(status.get("orderId")) != str(order_id)):
+        return None, "orderId missing or mismatched"
+    if status.get("symbol") != symbol:
+        return None, "symbol missing or mismatched"
+    if "side" in status and status.get("side") != side:
+        return None, "side mismatched"
+    if "positionSide" in status:
+        if position_side in ("LONG", "SHORT") and status.get("positionSide") != position_side:
+            return None, "positionSide mismatched"
+        if position_side == "BOTH" and status.get("positionSide") not in (None, "BOTH"):
+            return None, "positionSide mismatched"
+    if "type" in status and status.get("type") not in ("LIMIT_MAKER", "LIMIT"):
+        return None, "type mismatched"
+    if ("executedQty" not in status or status.get("executedQty") is None
+            or str(status.get("executedQty")).strip() == ""):
+        return None, "executedQty missing"
+    try:
+        executed = Decimal(str(status["executedQty"]))
+        raw_avg = status.get("avgPrice")
+        avg = Decimal(str(raw_avg if raw_avg not in (None, "") else "0"))
+    except (InvalidOperation, TypeError, ValueError):
+        return None, "executedQty or avgPrice invalid"
+    if not executed.is_finite() or executed < 0 or executed > qty:
+        return None, "executedQty out of range"
+    if executed < previous_filled:
+        return None, "executedQty decreased below previously observed fill"
+    if executed > 0:
+        if not avg.is_finite() or avg <= 0:
+            return None, "avgPrice missing or invalid for executed quantity"
+    elif not avg.is_finite() or avg < 0:
+        return None, "avgPrice invalid"
+    if status_name == "FILLED" and executed != qty:
+        return None, "FILLED status requires full executedQty"
+    return {"status": status_name, "executed_qty": executed, "avg_price": avg}, None
+
+
+def validate_limit_poll_status(status, *, order_id, symbol, side, position_side, qty):
+    if not isinstance(status, dict):
+        return None, "status is not an object"
+    status_name = status.get("status")
+    if status_name not in {
+            "NEW", "PARTIALLY_FILLED", "FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH"}:
+        return None, f"invalid status {status_name!r}"
+    if (order_id is None or status.get("orderId") is None
+            or str(status.get("orderId")) != str(order_id)):
+        return None, "orderId missing or mismatched"
+    if status.get("symbol") != symbol:
+        return None, "symbol missing or mismatched"
+    if "side" in status and status.get("side") != side:
+        return None, "side mismatched"
+    if "positionSide" in status:
+        if position_side in ("LONG", "SHORT") and status.get("positionSide") != position_side:
+            return None, "positionSide mismatched"
+        if position_side == "BOTH" and status.get("positionSide") not in (None, "BOTH"):
+            return None, "positionSide mismatched"
+    if "type" in status and status.get("type") not in ("LIMIT_MAKER", "LIMIT"):
+        return None, "type mismatched"
+    if ("executedQty" not in status or status.get("executedQty") is None
+            or str(status.get("executedQty")).strip() == ""):
+        return None, "executedQty missing"
+    try:
+        executed = Decimal(str(status["executedQty"]))
+        raw_avg = status.get("avgPrice")
+        avg = Decimal(str(raw_avg if raw_avg not in (None, "") else "0"))
+    except (InvalidOperation, TypeError, ValueError):
+        return None, "executedQty or avgPrice invalid"
+    if not executed.is_finite() or executed < 0 or executed > qty:
+        return None, "executedQty out of range"
+    if executed > 0:
+        if not avg.is_finite() or avg <= 0:
+            return None, "avgPrice missing or invalid for executed quantity"
+    elif not avg.is_finite() or avg < 0:
+        return None, "avgPrice invalid"
+    if status_name == "FILLED" and executed != qty:
+        return None, "FILLED status requires full executedQty"
+    return {"status": status_name, "executed_qty": executed, "avg_price": avg}, None
+
+
+def validate_market_poll_status(status, *, order_id, symbol, side, position_side, qty):
+    if not isinstance(status, dict):
+        return None, "status is not an object"
+    if (order_id is None or status.get("orderId") is None
+            or str(status.get("orderId")) != str(order_id)):
+        return None, "orderId missing or mismatched"
+    if status.get("symbol") != symbol:
+        return None, "symbol missing or mismatched"
+    if status.get("status") not in {
+            "NEW", "PARTIALLY_FILLED", "FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH"}:
+        return None, "status missing or invalid"
+    if "side" in status and status.get("side") != side:
+        return None, "side mismatched"
+    if "positionSide" in status and position_side in ("LONG", "SHORT"):
+        if status.get("positionSide") != position_side:
+            return None, "positionSide mismatched"
+    if ("executedQty" not in status or status.get("executedQty") is None
+            or str(status.get("executedQty")).strip() == ""):
+        return None, "executedQty missing"
+    try:
+        executed = Decimal(str(status["executedQty"]))
+        raw_avg = status.get("avgPrice")
+        avg = Decimal(str(raw_avg if raw_avg not in (None, "") else "0"))
+    except (InvalidOperation, TypeError, ValueError):
+        return None, "executedQty or avgPrice invalid"
+    if not executed.is_finite() or executed < 0 or executed > qty:
+        return None, "executedQty out of range"
+    if executed > 0 and (not avg.is_finite() or avg <= 0):
+        return None, "avgPrice missing or invalid for executed quantity"
+    if not avg.is_finite() or avg < 0:
+        return None, "avgPrice invalid"
+    if status.get("status") == "FILLED" and executed != qty:
+        return None, "FILLED status requires full executedQty"
+    return {"status": status.get("status"), "executed_qty": executed,
+            "avg_price": avg}, None
+
+
+def validate_market_create_response(result, *, symbol, side, position_side, qty):
+    if not isinstance(result, dict):
+        return None, "create response is not an object"
+    if result.get("orderId") is None:
+        return None, "orderId missing"
+    if result.get("symbol") != symbol:
+        return None, "symbol missing or mismatched"
+    status_name = result.get("status")
+    if status_name not in {
+            "NEW", "PARTIALLY_FILLED", "FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH"}:
+        return None, "status missing or invalid"
+    if "side" in result and result.get("side") != side:
+        return None, "side mismatched"
+    if "positionSide" in result and position_side in ("LONG", "SHORT"):
+        if result.get("positionSide") != position_side:
+            return None, "positionSide mismatched"
+    if ("executedQty" not in result or result.get("executedQty") is None
+            or str(result.get("executedQty")).strip() == ""):
+        return None, "executedQty missing"
+    try:
+        executed = Decimal(str(result["executedQty"]))
+        raw_avg = result.get("avgPrice")
+        avg = Decimal(str(raw_avg if raw_avg not in (None, "") else "0"))
+    except (InvalidOperation, TypeError, ValueError):
+        return None, "executedQty or avgPrice invalid"
+    if not executed.is_finite() or executed < 0 or executed > qty:
+        return None, "executedQty out of range"
+    if executed > 0 and (not avg.is_finite() or avg <= 0):
+        return None, "avgPrice missing or invalid for executed quantity"
+    if not avg.is_finite() or avg < 0:
+        return None, "avgPrice invalid"
+    if status_name == "FILLED" and executed != qty:
+        return None, "FILLED status requires full executedQty"
+    return {"status": status_name, "executed_qty": executed, "avg_price": avg}, None
+
 
 def validate_paper_positions(paper_state):
     positions = paper_state.get("positions")
@@ -97,6 +288,15 @@ class PortfolioExecutor:
             if qty == 0:
                 return {"status": "NO_ORDER", "message": "Округлилось до нуля"}
 
+        expected_reduction = ((position_side == "LONG" and side == "SELL")
+                              or (position_side == "SHORT" and side == "BUY"))
+        if reduce_only and not expected_reduction:
+            return {"status": "SKIPPED",
+                    "message": "Direction and reduction flag mismatch; no order"}
+        if position_side in ("LONG", "SHORT") and bool(reduce_only) != expected_reduction:
+            return {"status": "SKIPPED",
+                    "message": "Direction and reduction flag mismatch; no order"}
+
         # Проверка минимальной стоимости (Notional Value)
         try:
             if price <= 0:
@@ -129,20 +329,68 @@ class PortfolioExecutor:
                 **params
             )
 
-            # Извлекаем реальный исполненный объем из ответа биржи
-            order_id = result.get("orderId")
-            executed_qty = Decimal(str(result.get("executedQty", "0.0")))
-            avg_price = Decimal(str(result.get("avgPrice", "0.0")))
-            
+            create_ok, create_error = validate_market_create_response(
+                result, symbol=symbol, side=side, position_side=position_side, qty=abs(qty))
+            if create_error is not None:
+                logger.error(
+                    f"Market order create response unverified for {symbol}: {create_error}")
+                return {
+                    "status": "ERROR",
+                    "message": f"Market order response unverified; reconciliation required: {create_error}",
+                    "result": result, "execution_pending": True,
+                    "financials_confirmed": False, "trade_pnl": 0.0, "commission": 0.0,
+                }
+            order_id = result["orderId"]
+            executed_qty = create_ok["executed_qty"]
+            avg_price = create_ok["avg_price"]
+
+            if executed_qty > 0 and create_ok["status"] != "FILLED":
+                try:
+                    current_status = await self.connector.get_order_status(symbol, order_id)
+                except Exception as error:
+                    return {
+                        "status": "ERROR",
+                        "message": f"Current MARKET order status unverified; reconciliation required: {error}",
+                        "result": result, "execution_pending": True,
+                        "financials_confirmed": False, "trade_pnl": 0.0, "commission": 0.0,
+                    }
+                verified, error = validate_market_poll_status(
+                    current_status, order_id=order_id, symbol=symbol, side=side,
+                    position_side=position_side, qty=abs(qty))
+                if error is not None or verified["status"] != "FILLED" or verified["executed_qty"] != abs(qty):
+                    reason = error or "first MARKET fill not confirmed full FILLED by current status"
+                    return {
+                        "status": "ERROR",
+                        "message": f"MARKET current status unverified; reconciliation required: {reason}",
+                        "result": result, "execution_pending": True,
+                        "financials_confirmed": False, "trade_pnl": 0.0, "commission": 0.0,
+                    }
+                result.update(current_status)
+                executed_qty = verified["executed_qty"]
+                avg_price = verified["avg_price"]
+
             # [POLLING] Если Бинанс вернул 0 (бывает при задержках в ядре)
-            if executed_qty == 0 and order_id:
+            if (executed_qty == 0 and create_ok["status"] in {"NEW", "PARTIALLY_FILLED"}
+                    and order_id):
                 logger.info(f"Market order {order_id} initial fill is 0. Polling status...")
                 for _ in range(5):
                     await asyncio.sleep(0.3)
                     status = await self.connector.get_order_status(symbol, order_id)
+                    verified, error = validate_market_poll_status(
+                        status, order_id=order_id, symbol=symbol, side=side,
+                        position_side=position_side, qty=abs(qty))
+                    if error is not None:
+                        logger.error(
+                            f"Market order status unverified for {symbol} order {order_id}: {error}")
+                        return {
+                            "status": "ERROR",
+                            "message": f"Market order status unverified; reconciliation required: {error}",
+                            "result": result, "execution_pending": True,
+                            "financials_confirmed": False, "trade_pnl": 0.0, "commission": 0.0,
+                        }
                     result.update(status)
-                    executed_qty = Decimal(str(status.get("executedQty", "0.0")))
-                    avg_price = Decimal(str(status.get("avgPrice", "0.0")))
+                    executed_qty = verified["executed_qty"]
+                    avg_price = verified["avg_price"]
                     if executed_qty > 0: break
 
             if avg_price == 0 and executed_qty > 0:
@@ -151,7 +399,12 @@ class PortfolioExecutor:
             logger.info(f"Order EXECUTED on Binance: {side} {str_qty} {symbol} ({position_side}) | Fact Qty: {executed_qty}")
 
             if executed_qty == 0:
-                return {"status": "ERROR", "message": f"Binance executed 0.0 contracts for order {order_id}", "result": result, "trade_pnl": 0.0, "commission": 0.0}
+                return {
+                    "status": "ERROR",
+                    "message": f"Binance executed 0.0 contracts for order {order_id}",
+                    "result": result, "execution_pending": True,
+                    "financials_confirmed": False, "trade_pnl": 0.0, "commission": 0.0,
+                }
 
             # --- REAL TRADE DATA SYNC ---
             # Fetch actual trades to get real realized PnL and commission
@@ -209,6 +462,22 @@ class PortfolioExecutor:
             if qty == 0:
                 return {"status": "NO_ORDER", "message": "Округлилось до нуля"}
 
+        expected_reduction = ((position_side == "LONG" and side == "SELL")
+                              or (position_side == "SHORT" and side == "BUY"))
+        if reduce_only and not expected_reduction:
+            return {"status": "SKIPPED",
+                    "message": "Direction and reduction flag mismatch; no order"}
+        if position_side in ("LONG", "SHORT") and bool(reduce_only) != expected_reduction:
+            return {"status": "SKIPPED",
+                    "message": "Direction and reduction flag mismatch; no order"}
+
+        order = None
+        order_id = None
+        placement_attempted = False
+        filled_qty = Decimal('0.0')
+        avg_fill_price = Decimal('0.0')
+        execution_evidence = []
+        contradiction = None
         try:
             # 1. Получаем mid-price и проверяем стоимость
             order_book = await self.connector.get_order_book(symbol, limit=5)
@@ -241,23 +510,66 @@ class PortfolioExecutor:
                 "price": float(limit_price),
                 "position_side": position_side
             }
-            
+
+            placement_attempted = True
             order = await self.connector.place_limit_maker_order(**params)
 
             order_id = order["orderId"]
             logger.info(f"Limit order placed: {order_id}")
 
             # 4. Ждём исполнения
-            filled_qty = Decimal('0.0')
-            avg_fill_price = Decimal('0.0')
-
             for _ in range(timeout_sec):
                 await asyncio.sleep(1)
                 status = await self.connector.get_order_status(symbol, order_id)
-                filled_qty = Decimal(str(status.get("executedQty", 0)))
-                avg_fill_price = Decimal(str(status.get("avgPrice", 0))) if status.get("avgPrice") else avg_fill_price
+                execution_evidence.append({"phase": "poll", "response": deepcopy(status)})
+                previous_filled = filled_qty
+                verified_poll, poll_error = validate_limit_poll_status(
+                    status, order_id=order_id, symbol=symbol, side=side,
+                    position_side=position_side, qty=qty)
+                if poll_error is not None:
+                    return {
+                        "status": "ERROR",
+                        "message": f"Limit polling status unverified; reconciliation required: {poll_error}",
+                        "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                        "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                        "financials_confirmed": False, "execution_pending": True,
+                        "max_confirmed_qty": filled_qty,
+                        "execution_evidence": execution_evidence,
+                        "result": order,
+                    }
+                observed_qty = verified_poll["executed_qty"]
+                if observed_qty < filled_qty:
+                    contradiction = {
+                        "max_confirmed_qty": filled_qty,
+                        "observed_qty": observed_qty,
+                        "message": (f"Limit executedQty decreased from {filled_qty} "
+                                    f"to {observed_qty} for order {order_id}; "
+                                    "reconciliation required"),
+                    }
+                    break
+                filled_qty = observed_qty
+                if verified_poll["avg_price"] > 0:
+                    avg_fill_price = verified_poll["avg_price"]
 
-                if status["status"] == "FILLED":
+                if verified_poll["status"] == "FILLED":
+                    verified, error = validate_limit_terminal_status(
+                        status, order_id=order_id, symbol=symbol, side=side,
+                        position_side=position_side, qty=qty,
+                        previous_filled=previous_filled)
+                    if error is not None:
+                        return {
+                            "status": "ERROR",
+                            "message": f"Limit terminal status unverified; reconciliation required: {error}",
+                            "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                            "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                            "financials_confirmed": False, "execution_pending": True,
+                            "max_confirmed_qty": filled_qty,
+                            "execution_evidence": execution_evidence,
+                            "result": order,
+                        }
+                    filled_qty = verified["executed_qty"]
+                    avg_fill_price = (verified["avg_price"] if verified["avg_price"] > 0
+                                      else avg_fill_price)
                     # --- REAL DATA SYNC ---
                     real_pnl = Decimal('0.0')
                     real_commission = Decimal('0.0')
@@ -268,7 +580,8 @@ class PortfolioExecutor:
                         for t in trades:
                             real_pnl += Decimal(str(t.get("realizedPnl", "0.0")))
                             real_commission += Decimal(str(t.get("commission", "0.0")))
-                    except: pass
+                    except Exception:
+                        pass
 
                     return {
                         "status": "SUCCESS_LIMIT",
@@ -282,78 +595,330 @@ class PortfolioExecutor:
                         "result": order
                     }
 
-            # 5. Timeout — отменяем и добиваем market
-            logger.warning(f"Limit order timeout ({timeout_sec}s). Cancelling and fallback to market.")
-            await self.connector.cancel_order(symbol, order_id)
-
-            # Добиваем остаток market-ордером
-            remaining_qty = qty - filled_qty
-            if remaining_qty > 0 and fuse_gate and reduce_only:
-                # Mandatory live re-confirmation before crossing the spread: a reduction reaches
-                # the market fallback only when closing is confirmed profitable at taker prices;
-                # missing rate/book/depth => unconfirmed => remainder skipped, filled limit part kept
-                entry = Decimal(str(fuse_gate.get("entry_price", 0)))
-                raw_fee = fuse_gate.get("taker_fee")
-                taker_fee = Decimal(str(raw_fee)) if raw_fee is not None else None
-                px = None
+            if contradiction is not None:
+                cancel_error = None
                 try:
-                    fresh = await self.connector.get_order_book(symbol, limit=5)
-                    book_side = "bids" if side == "SELL" else "asks"
-                    px = book_vwap([(Decimal(str(p)), Decimal(str(q))) for p, q in fresh.get(book_side, [])],
-                                   remaining_qty)
-                except Exception:
-                    px = None
-                # shortcut: book re-fetched inside this call, so snapshot age is structurally ~0
-                confirmed = entry > 0 and taker_fee is not None and Decimal('0') <= taker_fee < 1 and px is not None
-                if side == "SELL":
-                    profitable = confirmed and px * (Decimal('1') - taker_fee) > entry
-                else:
-                    profitable = confirmed and px * (Decimal('1') + taker_fee) < entry
-                if not profitable:
-                    logger.warning(f"FUSE pre-fallback gate: {side} {symbol} close unconfirmed or unprofitable; market remainder skipped")
-                    remaining_qty = Decimal('0')
-            market_pnl = Decimal('0.0')
-            market_comm = Decimal('0.0')
-            market_financials_confirmed = True
-            total_executed = filled_qty
-            
-            if remaining_qty > 0:
-                if (abs(remaining_qty) * mid_price) >= min_notional:
-                    market_result = await self.execute_market_order(
-                        symbol=symbol, qty=remaining_qty, side=side, step_size=Decimal('0'),
-                        position_side=position_side, min_notional=min_notional, price=mid_price
-                    )
-                    if market_result["status"] == "SUCCESS":
-                        market_financials_confirmed = market_result.get("financials_confirmed") is True
-                        total_executed += Decimal(str(market_result["executed_qty"]))
-                        market_pnl = Decimal(str(market_result["realized_pnl"]))
-                        market_comm = Decimal(str(market_result["commission"]))
+                    await self.connector.cancel_order(symbol, order_id)
+                except Exception as error:
+                    cancel_error = error
+                if cancel_error is None:
+                    try:
+                        final_status = await self.connector.get_order_status(symbol, order_id)
+                        execution_evidence.append(
+                            {"phase": "cancel", "response": deepcopy(final_status)})
+                    except Exception as error:
+                        cancel_error = error
+                message = contradiction["message"]
+                if cancel_error is not None:
+                    message += f"; cancel/re-read unverified: {cancel_error}"
+                return {
+                    "status": "ERROR",
+                    "message": message,
+                    "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                    "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                    "financials_confirmed": False, "execution_pending": True,
+                    "max_confirmed_qty": contradiction["max_confirmed_qty"],
+                    "conflicting_executed_qty": contradiction["observed_qty"],
+                    "execution_evidence": execution_evidence,
+                    "result": order,
+                }
 
-            limit_pnl = Decimal('0.0')
-            limit_comm = Decimal('0.0')
-            trades = []
-            if filled_qty > 0:
+            # 5. Timeout — cancel, verify fresh terminal status; never send MARKET by stale filled_qty.
+            logger.warning(
+                f"Limit order timeout ({timeout_sec}s). Cancelling and reconciling; no stale-size fallback.")
+            await self.connector.cancel_order(symbol, order_id)
+            try:
+                final_status = await self.connector.get_order_status(symbol, order_id)
+                execution_evidence.append(
+                    {"phase": "cancel", "response": deepcopy(final_status)})
+            except Exception as error:
+                logger.error(f"Limit cancel status unverified for {symbol} order {order_id}: {error}")
+                return {
+                    "status": "ERROR",
+                    "message": f"Limit cancel status unverified; reconciliation required: {error}",
+                    "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                    "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                    "financials_confirmed": False, "execution_pending": True,
+                    "max_confirmed_qty": filled_qty,
+                    "execution_evidence": execution_evidence, "result": order,
+                }
+            verified, error = validate_limit_terminal_status(
+                final_status, order_id=order_id, symbol=symbol, side=side,
+                position_side=position_side, qty=qty, previous_filled=filled_qty)
+            if error is not None:
+                return {
+                    "status": "ERROR",
+                    "message": f"Limit cancel outcome unverified; reconciliation required: {error}",
+                    "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                    "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                    "financials_confirmed": False, "execution_pending": True,
+                    "max_confirmed_qty": filled_qty,
+                    "execution_evidence": execution_evidence, "result": order,
+                }
+            fresh_executed = verified["executed_qty"]
+            fresh_avg = verified["avg_price"]
+            if reduce_only:
+                if fresh_executed == 0:
+                    return {
+                        "status": "NO_ORDER",
+                        "message": "Limit order terminal with zero fill",
+                        "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                        "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                        "financials_confirmed": True, "result": order,
+                        "order_type": "LIMIT_MAKER",
+                    }
+                limit_pnl = Decimal('0.0')
+                limit_comm = Decimal('0.0')
+                trades = []
                 try:
                     await asyncio.sleep(0.3)
                     trades = await self.connector.get_order_trades(symbol, order_id)
                     for t in trades:
                         limit_pnl += Decimal(str(t.get("realizedPnl", "0.0")))
                         limit_comm += Decimal(str(t.get("commission", "0.0")))
-                except: pass
+                except Exception:
+                    pass
+                return {
+                    "status": "SUCCESS_LIMIT" if verified["status"] == "FILLED" else "SUCCESS_FALLBACK",
+                    "executed_qty": fresh_executed,
+                    "avg_price": fresh_avg,
+                    "realized_pnl": limit_pnl,
+                    "commission": limit_comm,
+                    "financials_confirmed": financials_confirmed(trades, fresh_executed),
+                    "order_type": "LIMIT_MAKER",
+                    "result": order,
+                }
 
+            # Legacy ADD timeout path: reject late fill changes and unverified market outcome.
+            if fresh_executed != filled_qty:
+                return {
+                    "status": "ERROR",
+                    "message": "Limit late fill changed after cancel; reconciliation required",
+                    "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                    "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                    "financials_confirmed": False, "execution_pending": True,
+                    "max_confirmed_qty": max(filled_qty, fresh_executed),
+                    "execution_evidence": execution_evidence, "result": order,
+                }
+            if fresh_executed == qty:
+                limit_pnl = Decimal('0.0')
+                limit_comm = Decimal('0.0')
+                trades = []
+                try:
+                    await asyncio.sleep(0.3)
+                    trades = await self.connector.get_order_trades(symbol, order_id)
+                    for t in trades:
+                        limit_pnl += Decimal(str(t.get("realizedPnl", "0.0")))
+                        limit_comm += Decimal(str(t.get("commission", "0.0")))
+                except Exception:
+                    pass
+                if not financials_confirmed(trades, fresh_executed):
+                    return {
+                        "status": "ERROR",
+                        "message": "Limit full fill financials unverified; reconciliation required",
+                        "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                        "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                        "financials_confirmed": False, "execution_pending": True,
+                        "result": order,
+                    }
+                return {
+                    "status": "SUCCESS_LIMIT" if verified["status"] == "FILLED" else "SUCCESS_FALLBACK",
+                    "executed_qty": fresh_executed,
+                    "avg_price": fresh_avg,
+                    "realized_pnl": limit_pnl,
+                    "commission": limit_comm,
+                    "financials_confirmed": True,
+                    "order_type": "LIMIT_MAKER",
+                    "result": order,
+                }
+            remaining_qty = qty - fresh_executed
+            if abs(remaining_qty) * mid_price < min_notional:
+                if fresh_executed == 0:
+                    return {
+                        "status": "NO_ORDER",
+                        "message": "Limit order terminal with no executable remainder",
+                        "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                        "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                        "financials_confirmed": True, "result": order,
+                        "order_type": "LIMIT_MAKER",
+                    }
+                limit_pnl = Decimal('0.0')
+                limit_comm = Decimal('0.0')
+                trades = []
+                try:
+                    await asyncio.sleep(0.3)
+                    trades = await self.connector.get_order_trades(symbol, order_id)
+                    for t in trades:
+                        limit_pnl += Decimal(str(t.get("realizedPnl", "0.0")))
+                        limit_comm += Decimal(str(t.get("commission", "0.0")))
+                except Exception:
+                    pass
+                if not financials_confirmed(trades, fresh_executed):
+                    return {
+                        "status": "ERROR",
+                        "message": "Limit partial fill financials unverified; reconciliation required",
+                        "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                        "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                        "financials_confirmed": False, "execution_pending": True,
+                        "result": order,
+                    }
+                return {
+                    "status": "SUCCESS_FALLBACK",
+                    "executed_qty": fresh_executed,
+                    "avg_price": fresh_avg,
+                    "realized_pnl": limit_pnl,
+                    "commission": limit_comm,
+                    "financials_confirmed": True,
+                    "order_type": "LIMIT_MAKER",
+                    "result": order,
+                }
+            market_result = await self.execute_market_order(
+                symbol=symbol, qty=remaining_qty, side=side, step_size=Decimal('0'),
+                reduce_only=False, position_side=position_side,
+                min_notional=min_notional, price=mid_price)
+            if (market_result.get("status") != "SUCCESS"
+                    or market_result.get("financials_confirmed") is not True
+                    or market_result.get("execution_pending")):
+                return {
+                    "status": "ERROR",
+                    "message": "Market fallback outcome unverified; reconciliation required",
+                    "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                    "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                    "financials_confirmed": False, "execution_pending": True,
+                    "max_confirmed_qty": filled_qty,
+                    "execution_evidence": execution_evidence, "result": order,
+                }
+            market_payload = market_result.get("result")
+            market_order_id = (market_payload.get("orderId")
+                               if isinstance(market_payload, dict) else None)
+            market_status = market_payload.get("status") if isinstance(market_payload, dict) else None
+            if (market_order_id is None or str(market_order_id) == str(order_id)
+                    or market_status != "FILLED"):
+                return {
+                    "status": "ERROR",
+                    "message": "Market fallback identity unverified; reconciliation required",
+                    "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                    "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                    "financials_confirmed": False, "execution_pending": True,
+                    "max_confirmed_qty": filled_qty,
+                    "execution_evidence": execution_evidence, "result": order,
+                }
+            try:
+                market_qty = Decimal(str(market_result.get("executed_qty", "0")))
+                market_avg = Decimal(str(market_result.get("avg_price", "0")))
+                market_pnl = Decimal(str(market_result.get("realized_pnl", "0")))
+                market_comm = Decimal(str(market_result.get("commission", "0")))
+            except (InvalidOperation, TypeError, ValueError):
+                return {
+                    "status": "ERROR",
+                    "message": "Market fallback facts invalid; reconciliation required",
+                    "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                    "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                    "financials_confirmed": False, "execution_pending": True,
+                    "max_confirmed_qty": filled_qty,
+                    "execution_evidence": execution_evidence, "result": order,
+                }
+            if (not market_qty.is_finite() or market_qty != remaining_qty
+                    or not market_avg.is_finite() or market_avg <= 0
+                    or not market_pnl.is_finite() or not market_comm.is_finite()
+                    or market_comm < 0):
+                return {
+                    "status": "ERROR",
+                    "message": "Market fallback quantity unverified; reconciliation required",
+                    "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                    "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                    "financials_confirmed": False, "execution_pending": True,
+                    "max_confirmed_qty": filled_qty,
+                    "execution_evidence": execution_evidence, "result": order,
+                }
+            limit_pnl = Decimal('0.0')
+            limit_comm = Decimal('0.0')
+            trades = []
+            if fresh_executed > 0:
+                try:
+                    await asyncio.sleep(0.3)
+                    trades = await self.connector.get_order_trades(symbol, order_id)
+                    for t in trades:
+                        limit_pnl += Decimal(str(t.get("realizedPnl", "0.0")))
+                        limit_comm += Decimal(str(t.get("commission", "0.0")))
+                except Exception:
+                    pass
+                if not financials_confirmed(trades, fresh_executed):
+                    return {
+                        "status": "ERROR",
+                        "message": "Limit partial fill financials unverified; reconciliation required",
+                        "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                        "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                        "financials_confirmed": False, "execution_pending": True,
+                        "max_confirmed_qty": filled_qty,
+                        "execution_evidence": execution_evidence, "result": order,
+                    }
+            fills = []
+            if fresh_executed > 0:
+                fills.append({
+                    "order_type": "LIMIT_MAKER", "order_id": order_id,
+                    "status": verified["status"], "executed_qty": fresh_executed,
+                    "avg_price": fresh_avg, "commission": limit_comm,
+                    "realized_pnl": limit_pnl, "financials_confirmed": True,
+                })
+            fills.append({
+                "order_type": "MARKET", "order_id": market_order_id,
+                "status": market_status, "executed_qty": market_qty,
+                "avg_price": market_avg, "commission": market_comm,
+                "realized_pnl": market_pnl, "financials_confirmed": True,
+            })
+            total_qty = fresh_executed + market_qty
+            total_pnl = limit_pnl + market_pnl
+            total_comm = limit_comm + market_comm
+            total_avg = (fresh_executed * fresh_avg + market_qty * market_avg) / total_qty if total_qty else Decimal('0')
+            if (not total_qty.is_finite() or total_qty != qty
+                    or not total_pnl.is_finite() or not total_comm.is_finite()
+                    or not total_avg.is_finite()
+                    or sum(item["executed_qty"] for item in fills) != total_qty
+                    or sum(item["commission"] for item in fills) != total_comm
+                    or sum(item["realized_pnl"] for item in fills) != total_pnl):
+                return {
+                    "status": "ERROR",
+                    "message": "Separate LIMIT/MARKET accounting unverified; reconciliation required",
+                    "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                    "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                    "financials_confirmed": False, "execution_pending": True,
+                    "fills_separately_confirmed": False,
+                    "max_confirmed_qty": filled_qty,
+                    "execution_evidence": execution_evidence, "result": order,
+                }
             return {
                 "status": "SUCCESS_FALLBACK",
-                "executed_qty": total_executed,
-                "realized_pnl": limit_pnl + market_pnl,
-                "commission": limit_comm + market_comm,
-                "financials_confirmed": (market_financials_confirmed and
-                    (filled_qty == 0 or financials_confirmed(trades, filled_qty))),
-                # orderId: stable execution identity for the fill-receipt journal
-                "result": order
+                "executed_qty": total_qty,
+                "avg_price": total_avg,
+                "realized_pnl": total_pnl,
+                "commission": total_comm,
+                "financials_confirmed": True,
+                "fills_separately_confirmed": True,
+                "fills": fills,
+                "result": order,
             }
 
         except Exception as e:
             logger.error(f"Limit+Fallback FAILED: {e}")
+            if placement_attempted:
+                return {
+                    "status": "ERROR",
+                    "message": f"Limit execution outcome unverified; reconciliation required: {e}",
+                    "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                    "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                    "financials_confirmed": False, "execution_pending": True,
+                    "max_confirmed_qty": filled_qty,
+                    "execution_evidence": execution_evidence, "result": order,
+                }
+            if reduce_only:
+                return {
+                    "status": "ERROR",
+                    "message": f"Limit reduction unavailable; no fallback order: {e}",
+                    "executed_qty": Decimal('0'), "avg_price": Decimal('0'),
+                    "realized_pnl": Decimal('0'), "commission": Decimal('0'),
+                    "financials_confirmed": False, "execution_pending": True,
+                }
             return await self.execute_market_order(
                 symbol=symbol, qty=qty, side=side, step_size=step_size,
                 reduce_only=reduce_only, position_side=position_side,
@@ -463,6 +1028,13 @@ class PortfolioExecutor:
         side = ("BUY" if diff_usdt > 0 else "SELL") if pos_side == "LONG" else ("SELL" if diff_usdt > 0 else "BUY")
         order_qty = abs(diff_usdt / qty_price)
         reduce_only = (pos_side == "LONG" and side == "SELL") or (pos_side == "SHORT" and side == "BUY")
+        if (not paper_mode and "is_reduction" in action
+                and bool(action.get("is_reduction")) != reduce_only):
+            return {
+                "type": pos_side, "symbol": symbol, "side": side, "qty": 0.0,
+                "status": "SKIPPED", "message": "Direction and reduction flag mismatch; no order",
+                "reduce_only": reduce_only,
+            }
         if action.get('qty') is not None:
             exact_qty = Decimal(str(action['qty']))
             if not reduce_only or not exact_qty.is_finite() or exact_qty <= 0:
@@ -533,32 +1105,52 @@ class PortfolioExecutor:
         else:
             # Real mode
             async with self.semaphore:
+                limit_enabled, limit_offset, limit_timeout = self.get_limit_order_params(portfolio_cfg)
+                if limit_enabled:
+                    # MARKET-only: no REAL LIMIT/IOC path even when config requests it.
+                    return {
+                        "status": "SKIPPED",
+                        "message": "REAL LIMIT/IOC execution blocked: MARKET-only",
+                        "type": pos_side, "symbol": symbol, "side": side,
+                        "qty": 0.0, "price": 0.0, "commission": 0.0,
+                        "trade_pnl": 0.0, "financials_confirmed": False,
+                        "execution_pending": False, "reduce_only": reduce_only,
+                    }
                 if "cash_budget" in action:
-                    return await self._execute_cash_ioc(
-                        action, base_symbol, pos_side, side, reduce_only, order_qty,
-                        portfolio_cfg, paper_state, min_notional,
+                    # No production MARKET pre-submit cumulative price/fee/quantity bound.
+                    message = (
+                        "REAL ordinary reduce blocked: no provable MARKET pre-submit price/fee/quantity bound"
+                        if reduce_only else
+                        "REAL MARKET execution blocked: no guaranteed spend cap"
                     )
+                    return {
+                        "status": "SKIPPED",
+                        "message": message,
+                        "type": pos_side, "symbol": symbol, "side": side,
+                        "qty": 0.0, "price": 0.0, "commission": 0.0,
+                        "trade_pnl": 0.0, "financials_confirmed": False,
+                        "execution_pending": False, "reduce_only": reduce_only,
+                    }
+                if not reduce_only:
+                    # Direct non-cash REAL increase is not an admitted emergency close path.
+                    return {
+                        "status": "SKIPPED",
+                        "message": "REAL MARKET execution blocked: no guaranteed spend cap",
+                        "type": pos_side, "symbol": symbol, "side": side,
+                        "qty": 0.0, "price": 0.0, "commission": 0.0,
+                        "trade_pnl": 0.0, "financials_confirmed": False,
+                        "execution_pending": False, "reduce_only": reduce_only,
+                    }
 
-                # Обеспечиваем инициализацию коннектора
+                # Existing separate direct reduce-only close path (live_close/funding); unchanged.
                 if self.connector.client is None:
                     await self.connector.verify_connection()
 
-                # Обеспечиваем, что используем настройки из актуального конфига
-                limit_enabled, limit_offset, limit_timeout = self.get_limit_order_params(portfolio_cfg)
-                if limit_enabled:
-                    res = await self.execute_limit_with_fallback(
-                        symbol=base_symbol, qty=order_qty, side=side, step_size=step_size,
-                        reduce_only=reduce_only, position_side=pos_side, offset_pct=limit_offset,
-                        timeout_sec=limit_timeout, min_notional=min_notional, price=qty_price,
-                        fuse_gate=portfolio_cfg.get("fuse_gate", {}).get(pos_side)
-                    )
-                else:
-                    # Передаем Decimal напрямую без кастинга во float!
-                    res = await self.execute_market_order(
-                        symbol=base_symbol, qty=order_qty, side=side, step_size=step_size,
-                        reduce_only=reduce_only, position_side=pos_side, min_notional=min_notional, price=qty_price,
-                        **({"client_order_id": action["client_order_id"]} if action.get("client_order_id") else {})
-                    )
+                res = await self.execute_market_order(
+                    symbol=base_symbol, qty=order_qty, side=side, step_size=step_size,
+                    reduce_only=reduce_only, position_side=pos_side, min_notional=min_notional, price=qty_price,
+                    **({"client_order_id": action["client_order_id"]} if action.get("client_order_id") else {})
+                )
 
                 # Initialize defaults (fixes UnboundLocalError when res status is not SUCCESS)
                 trade_pnl = Decimal('0.0')
@@ -578,7 +1170,7 @@ class PortfolioExecutor:
                             "trade_pnl": 0.0, "commission": 0.0
                         }
 
-                    return {
+                    payload = {
                         "type": pos_side,
                         "symbol": symbol,
                         "side": side,
@@ -593,6 +1185,10 @@ class PortfolioExecutor:
                         "trade_pnl": float(trade_pnl),
                         "commission": float(commission)
                     }
+                    if res.get("fills_separately_confirmed"):
+                        payload["fills_separately_confirmed"] = True
+                        payload["fills"] = res.get("fills")
+                    return payload
                 
                 return {
                     "type": pos_side,
@@ -706,13 +1302,14 @@ class PortfolioExecutor:
             "commission": json_decimal(commission),
         }
 
-    async def execute_actions(self, actions: List[Dict[str, Any]], price: float, paper_mode: bool = True, portfolio_cfg: Optional[Dict[str, Any]] = None, step_sizes: Optional[Dict[str, float]] = None, paper_state: Optional[Dict] = None, cash_budget: Optional[Decimal] = None, initial_build: bool = False, virtual_balance: Decimal = Decimal("0")) -> List[Dict[str, Any]]:
+    async def execute_actions(self, actions: List[Dict[str, Any]], price: float, paper_mode: bool = True, portfolio_cfg: Optional[Dict[str, Any]] = None, step_sizes: Optional[Dict[str, float]] = None, paper_state: Optional[Dict] = None, cash_budget: Optional[Decimal] = None, initial_build: bool = False, virtual_balance: Decimal = Decimal("0"), real_increase_allowed: bool = True, real_reduction_allowed: bool = True) -> List[Dict[str, Any]]:
         """
         Execute reductions first, then use confirmed net proceeds for additions.
         """
         if not actions:
             return []
 
+        bounded_ioc = self._supports_capped_short_ioc()
         if not paper_mode and initial_build:
             initial_shorts = [a for a in actions if a.get("position_side") == "SHORT"
                               and not a.get("is_reduction")]
@@ -730,9 +1327,6 @@ class PortfolioExecutor:
                 except Exception:
                     return [{"status": "SKIPPED", "message": "Initial hedge needs a bounded SHORT increase"}
                             for action in actions]
-
-        if portfolio_cfg:
-            portfolio_cfg["limit_order_enabled"] = False
 
         # Surplus-First Doctrine: Execute SELLs (reductions) before BUYs (expansions)
         reductions = [a for a in actions if a.get("is_reduction")]
@@ -758,6 +1352,17 @@ class PortfolioExecutor:
             approved = dict(action)
             virtual = action.get("type") == "VIRTUAL_ORDER"
             if not paper_mode and not virtual:
+                reducing = bool(action.get("is_reduction"))
+                if not reducing and not (real_increase_allowed and bounded_ioc):
+                    results_map[id(action)] = {
+                        "status": "SKIPPED",
+                        "message": "REAL exposure increase blocked by capability prohibition"}
+                    continue
+                if reducing and not (real_reduction_allowed and bounded_ioc):
+                    results_map[id(action)] = {
+                        "status": "SKIPPED",
+                        "message": "REAL reduction requires bounded adapter contract or exact-owner close path"}
+                    continue
                 if cash_budget is None:
                     results_map[id(action)] = {"status": "SKIPPED", "message": "Missing REAL CASH budget"}
                     continue

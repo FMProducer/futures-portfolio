@@ -8,6 +8,8 @@ import random
 import re
 import sys
 import shutil
+import copy
+import hashlib
 from typing import Dict, List, Set, Any
 from decimal import Decimal, InvalidOperation
 from dotenv import load_dotenv
@@ -17,11 +19,11 @@ from pathlib import Path
 load_dotenv()
 
 from scanner.rank_tickers import main as run_scanner
-from core.storage import safe_load_json, safe_save_json, safe_load_json_sync, safe_save_json_sync
+from core.storage import safe_load_json, safe_save_json, safe_load_json_sync, safe_save_json_sync, update_json
 from core.connector import BinanceConnector
 from core.pm2_status import read_pm2_status
 from core import siphoning
-from core.executor import validate_paper_positions
+from core.executor import validate_paper_positions, require_bounded_real_execution
 
 # Настройка логирования
 BASE_PATH = Path(__file__).resolve().parent.parent
@@ -59,6 +61,189 @@ CONFIG_PATH = str(BASE_PATH / "config.json")
 # Restart guard: track last start time per ticker to prevent rapid restarts
 _RESTART_COOLDOWN_SEC = 30
 _last_start_time: dict[str, float] = {}
+
+REAL_HEARTBEAT_MAX_AGE_SEC = 120
+REAL_PROCESS_START_TOLERANCE_MS = 300000
+_UNSET = object()
+
+
+def real_stop_marker_path(core_path, ticker):
+    return Path(core_path) / f"operator_stop_{ticker}.json"
+
+
+def read_real_stop_marker(core_path, ticker):
+    path = real_stop_marker_path(core_path, ticker)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {"ticker": ticker, "status": "unknown"}
+    except (OSError, ValueError):
+        return {"ticker": ticker, "status": "unknown", "reason": "unreadable stop marker"}
+
+
+def real_heartbeat_age(core_path, ticker):
+    from datetime import datetime
+    log_path = Path(core_path) / "logs" / f"real_{ticker}.log"
+    if not log_path.is_file():
+        return None
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if "Heartbeat" not in line and "heartbeat" not in line:
+            continue
+        try:
+            stamp = datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+        except (ValueError, IndexError):
+            continue
+        return time.time() - stamp
+    return None
+
+
+async def confirm_real_owner(ticker, owner=None, config=None):
+    """Confirm active owner identity, start time and heartbeat freshness, or raise unknown."""
+    from core.real_allocation import active_owner
+    from core.funding import live_snapshot_pair_error
+    if owner is None:
+        owner = active_owner(BASE_PATH)
+    if not owner or owner.get("ticker") != ticker:
+        raise ValueError("REAL owner identity missing or mismatched")
+    state_path = CORE_PATH / f"real_state_{ticker}.json"
+    wallet_path = CORE_PATH / f"shadow_state_{ticker}.json"
+    error = live_snapshot_pair_error(str(state_path), str(wallet_path), ticker)
+    if error:
+        raise ValueError(f"REAL owner snapshots unconfirmed: {error}")
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        wallet = json.loads(wallet_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"REAL owner snapshots unreadable: {error}")
+    allocation = (state.get("live_funding") or {}).get("allocation")
+    if allocation != owner or state.get("base_ticker") != ticker or wallet.get("base_ticker") != ticker:
+        raise ValueError("REAL owner identity does not match snapshots")
+    started_at, snapshot_ms = state.get("started_at"), owner.get("snapshot_ms")
+    if (isinstance(started_at, bool) or not isinstance(started_at, (int, float))
+            or not math.isfinite(started_at) or started_at <= 0
+            or type(snapshot_ms) is not int or snapshot_ms <= 0):
+        raise ValueError("REAL owner start time missing")
+    if abs(started_at * 1000 - snapshot_ms) > 2000:
+        raise ValueError("REAL owner start time does not match receipt")
+    try:
+        processes = await get_pm2_processes()
+    except Exception as error:
+        raise ValueError(f"REAL process status unknown: {error}")
+    if not isinstance(processes, list):
+        raise ValueError("REAL process status unknown")
+    proc_name = f"real-{ticker.replace('USDT', '').lower()}"
+    matches = [p for p in processes if isinstance(p, dict) and p.get("name") == proc_name]
+    if len(matches) != 1:
+        raise ValueError(f"REAL process identity unconfirmed: expected one {proc_name}, got {len(matches)}")
+    process = matches[0]
+    pm2_env = process.get("pm2_env") if isinstance(process.get("pm2_env"), dict) else {}
+    pid = process.get("pid")
+    if (pm2_env.get("status") != "online" or isinstance(pid, bool)
+            or not isinstance(pid, int) or pid <= 0):
+        raise ValueError("REAL process PID stale or offline")
+    args = pm2_env.get("args")
+    if (not isinstance(args, list) or "--real" not in args
+            or not any(a == "--ticker" and i + 1 < len(args) and args[i + 1] == ticker
+                       for i, a in enumerate(args))):
+        raise ValueError("REAL process identity arguments unconfirmed")
+    process_start = pm2_env.get("pm_uptime")
+    if (isinstance(process_start, bool) or not isinstance(process_start, (int, float))
+            or not math.isfinite(process_start) or process_start <= 0):
+        raise ValueError("REAL process start time missing")
+    if abs(float(process_start) - snapshot_ms) > REAL_PROCESS_START_TOLERANCE_MS:
+        raise ValueError("REAL process start time does not match owner")
+    heartbeat_age = real_heartbeat_age(CORE_PATH, ticker)
+    if (heartbeat_age is None or not math.isfinite(heartbeat_age)
+            or heartbeat_age < 0 or heartbeat_age >= REAL_HEARTBEAT_MAX_AGE_SEC):
+        raise ValueError("REAL owner heartbeat freshness unconfirmed")
+    return {"owner_id": owner.get("id"), "process_name": proc_name, "pid": pid,
+            "pm_uptime": process_start, "snapshot_ms": snapshot_ms,
+            "started_at": started_at, "heartbeat_age_sec": round(heartbeat_age, 3)}
+
+
+def _merge_three_way(old, mine, latest, field="config"):
+    if mine is not _UNSET and latest is not _UNSET and mine == latest:
+        return copy.deepcopy(mine)
+    if mine is _UNSET:
+        return _UNSET if latest == old else copy.deepcopy(latest)
+    if latest is not _UNSET and old is not _UNSET and latest == old:
+        return copy.deepcopy(mine)
+    if mine == old:
+        return copy.deepcopy(latest) if latest is not _UNSET else _UNSET
+    if (isinstance(mine, dict) and isinstance(latest, dict)
+            and (old is _UNSET or isinstance(old, dict))):
+        old_dict = old if isinstance(old, dict) else {}
+        result = {}
+        for key in set(old_dict) | set(mine) | set(latest):
+            value = _merge_three_way(old_dict.get(key, _UNSET), mine.get(key, _UNSET),
+                                     latest.get(key, _UNSET), f"{field}.{key}")
+            if value is not _UNSET:
+                result[key] = value
+        return result
+    raise ValueError(f"Config write conflict for field: {field}")
+
+
+def _merge_swarm_config(latest, initial_config, config):
+    if not isinstance(latest, dict) or not latest:
+        raise ValueError("Config missing or invalid during swarm config save")
+    initial = initial_config if isinstance(initial_config, dict) else {}
+    merged = copy.deepcopy(latest)
+    for key, ours in config.items():
+        if key == "live_swarm":
+            continue
+        value = _merge_three_way(initial.get(key, _UNSET), ours, latest.get(key, _UNSET), key)
+        if value is _UNSET:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+
+    def _as_set(value):
+        return set(value) if isinstance(value, (list, set, tuple)) else set()
+
+    old_live = _as_set(initial.get("live_swarm"))
+    new_live = _as_set(latest.get("live_swarm"))
+    our_live = _as_set(config.get("live_swarm"))
+    external_add = new_live - old_live
+    external_remove = old_live - new_live
+    our_add = our_live - old_live
+    if external_add and our_add and external_add != our_add:
+        raise ValueError("Config write conflict for field: live_swarm")
+    if external_remove & our_add:
+        raise ValueError("Config write conflict for field: live_swarm")
+    merged_live = (our_live | external_add) - external_remove
+    from core.real_allocation import active_owner
+    owner = active_owner(BASE_PATH)
+    if owner and owner.get("ticker"):
+        ticker = owner.get("ticker")
+        marker = read_real_stop_marker(CORE_PATH, ticker)
+        if marker is None or marker.get("status") in ("pending", "unknown", "retired"):
+            if ticker in (old_live | new_live | our_live):
+                state_path = CORE_PATH / f"real_state_{ticker}.json"
+                try:
+                    state = json.loads(state_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    state = {}
+                terminal = bool(state.get("trailing_stop_triggered")
+                                and (state.get("live_close") or {}).get("status") == "complete")
+                if not terminal:
+                    merged_live.add(ticker)
+    merged["live_swarm"] = sorted(merged_live)
+    return merged
+
+
+async def _save_swarm_config(config_path, initial_config, config):
+    """Locked read-merge-write; independent concurrent edits survive, conflicts refuse."""
+    def updater(latest):
+        merged = _merge_swarm_config(latest, initial_config, config)
+        latest.clear()
+        latest.update(merged)
+        return copy.deepcopy(merged)
+    return await update_json(config_path, updater)
 
 async def get_running_bots_info() -> Dict[str, dict]:
     bots = {}
@@ -134,20 +319,102 @@ async def reconcile_swarm_state(target_tickers: List[str], mode: str) -> None:
     else:
         logger.debug(f"✅ Swarm стейт ({mode}) синхронизирован. Орфанов нет.")
 
-async def stop_bot(ticker: str, is_paper: bool = False):
+async def bind_real_stop_target(ticker, *, expected_owner_id=None, connector=None, config=None):
+    """Prove the current REAL owner/account/process match before any stop/close effect."""
+    from core.real_allocation import active_owner, account_key
+    owner = active_owner(BASE_PATH)
+    if not isinstance(owner, dict) or owner.get("ticker") != ticker or not owner.get("id"):
+        raise ValueError(f"REAL stop binding refused: active owner missing or mismatched: {ticker}")
+    if expected_owner_id is not None and owner.get("id") != expected_owner_id:
+        raise ValueError("REAL stop binding refused: expected owner id changed")
+    await confirm_real_owner(ticker, owner, config=config)
+    if config is None:
+        if not os.path.isfile(CONFIG_PATH):
+            raise ValueError("REAL stop binding refused: config unavailable")
+        config = safe_load_json_sync(CONFIG_PATH, {})
+    if not isinstance(config, dict) or not config:
+        raise ValueError("REAL stop binding refused: config invalid")
+    try:
+        config_sha256 = hashlib.sha256(Path(CONFIG_PATH).read_bytes()).hexdigest()
+    except OSError as error:
+        raise ValueError(f"REAL stop binding refused: config file unavailable: {error}") from error
+    if connector is None:
+        connector = BinanceConnector(
+            api_key=os.environ.get("BINANCE_API_KEY", config.get("api_key", "")),
+            secret_key=os.environ.get("BINANCE_SECRET_KEY", config.get("secret_key", "")),
+            testnet=config.get("testnet", True))
+    verify = getattr(connector, "verify_connection", None)
+    if not callable(verify):
+        raise ValueError("REAL stop binding refused: connector verification unavailable")
+    try:
+        await verify()
+    except Exception as error:
+        raise ValueError(f"REAL stop binding refused: connector verification failed: {error}") from error
+    try:
+        key = account_key(connector)
+    except Exception as error:
+        raise ValueError(f"REAL stop binding refused: account identity failed: {error}") from error
+    if key != owner.get("account_key"):
+        raise ValueError("REAL stop binding refused: connector account does not match owner")
+    owner_after = active_owner(BASE_PATH)
+    if owner_after != owner:
+        raise ValueError("REAL stop binding refused: active owner changed during verification")
+    return {"owner": owner, "connector": connector, "config": config,
+            "config_sha256": config_sha256}
+
+
+async def stop_bot(ticker: str, is_paper: bool = False, *,
+                   expected_owner_id=None, connector=None, config=None):
     prefix = "paper" if is_paper else "real"
     proc_name = f"{prefix}-{ticker.replace('USDT', '').lower()}"
+    if not is_paper:
+        marker = read_real_stop_marker(CORE_PATH, ticker)
+        if marker is not None:
+            if (expected_owner_id is None or marker.get("owner_id") != expected_owner_id
+                    or marker.get("status") not in ("pending", "retired")):
+                raise ValueError("REAL stop binding refused: stop marker mismatch or repeat")
+        binding = await bind_real_stop_target(
+            ticker, expected_owner_id=expected_owner_id, connector=connector, config=config)
+        expected_owner_id = binding["owner"]["id"]
     try:
         code = await (await asyncio.create_subprocess_shell(
             f"pm2 delete {proc_name}",
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
         )).wait()
         if not is_paper:
+            if code != 0:
+                raise RuntimeError(f'REAL process stop failed; close not started: {ticker}')
+            try:
+                remaining = await get_pm2_processes()
+            except Exception as error:
+                raise RuntimeError(
+                    f'REAL process stop unconfirmed; close not started: {ticker}: {error}') from error
+            if (not isinstance(remaining, list) or any(
+                    isinstance(process, dict) and process.get("name") == proc_name
+                    for process in remaining)):
+                raise RuntimeError(f'REAL process stop unconfirmed; close not started: {ticker}')
+            from core.real_allocation import active_owner
+            if active_owner(BASE_PATH) is None or active_owner(BASE_PATH).get("id") != expected_owner_id:
+                raise RuntimeError(f'REAL process stop owner changed; close not started: {ticker}')
             env = os.environ.copy()
             env['PYTHONPATH'] = str(BASE_PATH)
+            digest = binding.get("config_sha256") if isinstance(binding, dict) else None
+            if not digest:
+                raise RuntimeError(f'REAL close binding missing config digest; close not started: {ticker}')
+            try:
+                current_digest = hashlib.sha256(Path(CONFIG_PATH).read_bytes()).hexdigest()
+            except OSError as error:
+                raise RuntimeError(
+                    f'REAL close config unavailable; close not started: {ticker}: {error}') from error
+            if current_digest != digest:
+                raise RuntimeError(f'REAL close config changed after preflight; close not started: {ticker}')
             close = await asyncio.create_subprocess_exec(
                 sys.executable, str(CORE_PATH/'main.py'), '--config', str(CONFIG_PATH),
-                '--ticker', ticker, '--stop', '--real', cwd=str(BASE_PATH), env=env)
+                '--ticker', ticker, '--stop', '--real',
+                '--expected-owner-id', str(expected_owner_id),
+                '--expected-account-key', str(binding["owner"].get("account_key")),
+                '--expected-config-sha256', digest,
+                cwd=str(BASE_PATH), env=env)
             if await close.wait() != 0:
                 raise RuntimeError(f'REAL close failed; allocation retained: {ticker}')
         if is_paper and (CORE_PATH / "paper_budget.sqlite").exists():
@@ -512,9 +779,47 @@ def worker_source_args(is_paper, config, runtime_root, ticker):
 
 
 async def start_bot(ticker: str, is_paper: bool = True, config: dict = None):
+    if not is_paper:
+        guard_config = config or {}
+        guard_connector = BinanceConnector(
+            api_key=os.environ.get("BINANCE_API_KEY", guard_config.get("api_key", "")),
+            secret_key=os.environ.get("BINANCE_SECRET_KEY", guard_config.get("secret_key", "")),
+            testnet=guard_config.get("testnet", True))
+        require_bounded_real_execution(guard_connector, ticker, guard_config)
     entrypoint, runtime_arg = worker_source_args(is_paper, config, BASE_PATH, ticker)
     if runtime_arg and f"p_{ticker}" in await get_running_bots_info():
         return
+    if not is_paper:
+        marker = read_real_stop_marker(CORE_PATH, ticker)
+        if marker is not None:
+            raise ValueError(
+                f"REAL launch refused: stop registration blocks restart: {ticker} "
+                f"({marker.get('status', 'unknown')})")
+        from core.real_allocation import active_owner
+        owner = active_owner(BASE_PATH)
+        proc_name = f"real-{ticker.replace('USDT', '').lower()}"
+        try:
+            raw_processes = await get_pm2_processes()
+        except Exception as error:
+            raise ValueError(f"REAL launch refused: process status unknown: {error}")
+        if not isinstance(raw_processes, list):
+            raise ValueError("REAL launch refused: process status unknown")
+        matching = [p for p in raw_processes
+                    if isinstance(p, dict) and p.get("name") == proc_name]
+        if owner is not None:
+            if owner.get("ticker") != ticker:
+                raise ValueError(f"REAL launch refused: active owner already exists: {owner.get('ticker')}")
+            if matching:
+                await confirm_real_owner(ticker, owner, config)
+                logger.info("REAL owner already confirmed; duplicate launch skipped: %s", ticker)
+                return
+            registered = (config or {}).get("live_swarm") or []
+            if ticker not in registered:
+                raise ValueError(f"REAL launch refused: active owner already exists: {ticker}")
+        elif matching:
+            raise ValueError(
+                f"REAL launch refused: existing {proc_name} process has no confirmed owner; "
+                "reconciliation required")
     if not is_paper:
         from core.funding import recover_funding_boundary, RECOVERY_FAILED
         recovered, _, _ = recover_funding_boundary(str(CORE_PATH/f'real_state_{ticker}.json'),
@@ -938,10 +1243,134 @@ async def get_bot_efficiency(ticker: str, config: dict, is_real: bool = False) -
         "trailing_stop_paper_timeout_end": state.get("trailing_stop_paper_timeout_end", 0.0)
     }
 
+async def _confirmed_existing_real_owner(connector, config):
+    from core.real_allocation import active_owner, account_key
+    owner = active_owner(BASE_PATH)
+    if not isinstance(owner, dict) or not isinstance(owner.get("ticker"), str) or not owner.get("id"):
+        return None
+    ticker = owner["ticker"]
+    try:
+        await confirm_real_owner(ticker, owner, config=config)
+        if account_key(connector) != owner.get("account_key"):
+            raise ValueError("REAL owner account key does not match connector")
+    except Exception as error:
+        logger.warning(
+            "REAL existing owner unconfirmed; broad REAL stop/delete disabled: %s", error)
+        return None
+    return owner
+
+
+async def _stop_existing_real_owner(owner, reason):
+    from . import operator_real as operator
+    ticker = owner["ticker"]
+    logger.warning("REAL existing owner exact-owner stop/reconcile (%s): %s", reason, ticker)
+    return await operator.stop(ticker, expected_owner_id=owner["id"])
+
+
+def _preserve_active_real_owner_registration(config, ticker, owner_id=None):
+    from core.real_allocation import active_owner
+    try:
+        current = active_owner(BASE_PATH)
+    except Exception:
+        current = None
+    if (isinstance(current, dict) and current.get("ticker") == ticker
+            and (owner_id is None or current.get("id") == owner_id)):
+        live_swarm = set(config.get("live_swarm") or [])
+        live_swarm.add(ticker)
+        config["live_swarm"] = live_swarm
+        return True
+    return False
+
+
+async def _attempt_existing_real_owner_stop(owner, reason, config):
+    try:
+        await _stop_existing_real_owner(owner, reason)
+    except Exception as error:
+        logger.critical(
+            "REAL existing owner stop failed (%s): %s; flag/owner/outcome preserved "
+            "for reconciliation and PAPER cycle continues", reason, error)
+        _preserve_active_real_owner_registration(
+            config, owner.get("ticker"), owner.get("id"))
+        return False
+    return True
+
+
+async def _resume_existing_real_owner_stop(ticker, owner_id, config):
+    from . import operator_real as operator
+    try:
+        await operator.stop(ticker, expected_owner_id=owner_id)
+    except Exception as error:
+        logger.critical(
+            "REAL existing owner stop resume failed (%s): %s; flag/owner/outcome preserved "
+            "for reconciliation and PAPER cycle continues", ticker, error)
+        _preserve_active_real_owner_registration(config, ticker, owner_id)
+        return False
+    live_swarm = set(config.get("live_swarm") or [])
+    live_swarm.discard(ticker)
+    config["live_swarm"] = live_swarm
+    return True
+
+
+async def _reconcile_existing_real_owner(connector, owner):
+    ticker = owner["ticker"]
+    try:
+        positions = await connector.get_positions()
+    except Exception as error:
+        logger.warning("REAL existing owner reconciliation unavailable for %s: %s", ticker, error)
+        return
+    if not isinstance(positions, dict):
+        logger.warning("REAL existing owner reconciliation invalid positions payload for %s", ticker)
+        return
+    wallet = await safe_load_json(str(CORE_PATH / f"shadow_state_{ticker}.json"), {})
+    shadow = (wallet.get("positions") if isinstance(wallet, dict) else None) or {}
+    mismatches, open_positions, unowned = [], {}, set()
+    for key, position in positions.items():
+        if not isinstance(key, str) or not isinstance(position, dict):
+            mismatches.append(f"invalid exchange position {key!r}")
+            continue
+        ticker_part = key.split("_")[0]
+        try:
+            qty = abs(Decimal(str(position.get("qty", "0"))))
+        except (InvalidOperation, ValueError):
+            mismatches.append(f"invalid exchange qty {key}")
+            continue
+        if not qty.is_finite():
+            mismatches.append(f"non-finite exchange qty {key}")
+            continue
+        if qty != 0:
+            if ticker_part == ticker:
+                open_positions[key] = str(qty)
+            else:
+                unowned.add(ticker_part)
+    for leg in ("LONG", "SHORT"):
+        key = f"{ticker}_{leg}"
+        try:
+            exchange_qty = abs(Decimal(str((positions.get(key) or {}).get("qty", "0"))))
+            shadow_qty = abs(Decimal(str(shadow.get(key, 0))))
+        except (InvalidOperation, ValueError, AttributeError):
+            mismatches.append(f"{key}: invalid quantity")
+            continue
+        if not exchange_qty.is_finite() or not shadow_qty.is_finite() or exchange_qty != shadow_qty:
+            mismatches.append(f"{key}: exchange={exchange_qty} shadow={shadow_qty}")
+    if mismatches:
+        logger.warning(
+            "REAL existing owner reconciliation mismatch for %s: %s; manual reconciliation required",
+            ticker, "; ".join(mismatches))
+    else:
+        logger.info(
+            "REAL existing owner reconciled: %s open positions=%s; new order/start remains refused",
+            ticker, sorted(open_positions))
+    if unowned:
+        logger.warning(
+            "REAL unowned exchange exposure preserved; broad stop/delete disabled: %s",
+            sorted(unowned))
+
+
 async def manage_swarm():
     logger.info("--- Starting Pure Live Supervisor (Strict Scanner Sync) ---")
     config = await safe_load_json(CONFIG_PATH, {})
     if not config: return
+    initial_config = copy.deepcopy(config)
     from scanner.backtest_gate import admission_windows, scanner_min_volume
     admission_windows(config)
     scanner_min_volume(config)
@@ -974,13 +1403,33 @@ async def manage_swarm():
     api_key = os.environ.get("BINANCE_API_KEY", config.get("api_key", ""))
     secret_key = os.environ.get("BINANCE_SECRET_KEY", config.get("secret_key", ""))
     connector = None
+    real_capability_refused = None
     if not paper_only:
         connector = BinanceConnector(api_key=api_key, secret_key=secret_key, testnet=config.get("testnet", True))
-        await connector.verify_connection()
+        guard_ticker = (config.get("real_whitelist") or config.get("tickers") or [""])[0]
+        try:
+            require_bounded_real_execution(connector, guard_ticker, config)
+        except ValueError as error:
+            real_capability_refused = error
+            logger.warning("REAL management disabled by capability preflight: %s", error)
+        else:
+            await connector.verify_connection()
+    manage_real = not paper_only and real_capability_refused is None
+    real_owner = None
+    if real_capability_refused is not None and not paper_only:
+        real_owner = await _confirmed_existing_real_owner(connector, config)
+        if real_owner is not None:
+            logger.warning(
+                "REAL new start disabled by capability; exact-owner accompaniment enabled: %s",
+                real_owner["ticker"])
+        else:
+            logger.warning(
+                "REAL new start disabled by capability; no confirmed existing owner; "
+                "REAL management skipped and PAPER preserved")
 
     # !!! [SAFETY GATE] !!!
     # 0. Принудительная проверка согласованности роя с биржевыми позициями
-    healed_tickers = set() if paper_only else await enforce_swarm_consistency(connector, config)
+    healed_tickers = set() if not manage_real else await enforce_swarm_consistency(connector, config)
 
     # 0.5. [SSOT] Чтение и маршрутизация сигналов от ботов (stop/exit flags)
     # Worker → Read-Only + Signal. Supervisor — единственный мутатор config.json.
@@ -1002,8 +1451,24 @@ async def manage_swarm():
                 continue
 
             signal_type, mode_tag, ticker = parts
-            if paper_only and mode_tag != "paper":
-                continue
+            resume_stop_owner_id = None
+            if mode_tag != "paper":
+                if paper_only:
+                    continue
+                if real_capability_refused is not None and (
+                        real_owner is None or ticker != real_owner.get("ticker")):
+                    if signal_type == "stop":
+                        marker = read_real_stop_marker(CORE_PATH, ticker)
+                        if (isinstance(marker, dict)
+                                and marker.get("status") in ("pending", "retired")
+                                and isinstance(marker.get("owner_id"), str)
+                                and marker.get("owner_id")):
+                            resume_stop_owner_id = marker["owner_id"]
+                    if resume_stop_owner_id is None:
+                        logger.warning(
+                            "REAL signal preserved; no confirmed existing owner for %s; "
+                            "broad stop/delete disabled", flag_file.name)
+                        continue
 
             # 1. Удаляем из live_swarm в любом случае
             live_swarm = config.get("live_swarm", [])
@@ -1068,9 +1533,10 @@ async def manage_swarm():
                             raise ValueError(f"SAFE credit requires verified flat REAL positions: {ticker}")
                     siphoning.credit_reserve(config, mode_tag, ticker, closed)
                 if strategy_stop or signal_type in ("siphon", "drawdown"):
-                    await safe_save_json(CONFIG_PATH, {**config,
-                        "black_list": sorted(config.get("black_list", [])),
-                        "live_swarm": sorted(config.get("live_swarm", []))})
+                    signal_config = copy.deepcopy(config)
+                    signal_config["black_list"] = sorted(config.get("black_list", []))
+                    signal_config["live_swarm"] = sorted(config.get("live_swarm", []))
+                    await _save_swarm_config(CONFIG_PATH, initial_config, signal_config)
 
                 logger.info(
                     f"✅ EXIT signal: {ticker} ({mode_tag}) → {prob_key} "
@@ -1078,6 +1544,21 @@ async def manage_swarm():
                 )
             else:
                 logger.warning(f"⚠️ Unknown signal type '{signal_type}' for {ticker}. Ignoring.")
+
+            stop_failed = False
+            if mode_tag == "real" and signal_type == "stop":
+                if real_owner is not None and ticker == real_owner.get("ticker"):
+                    if not await _attempt_existing_real_owner_stop(
+                            real_owner, "stop signal", config):
+                        stop_failed = True
+                    real_owner = None
+                elif resume_stop_owner_id is not None:
+                    if not await _resume_existing_real_owner_stop(
+                            ticker, resume_stop_owner_id, config):
+                        stop_failed = True
+                    real_owner = None
+            if stop_failed:
+                continue
 
             # 3. Удаляем обработанный флаг (async — не блокируем event loop)
             try:
@@ -1093,7 +1574,7 @@ async def manage_swarm():
 
     # Prune expired entries from blacklists and apply Amnesty (reset state)
     for mode, bl_dict, bl_key in [("paper", bl_paper, "toxic_blacklist_paper"), ("real", bl_real, "toxic_blacklist_real")]:
-        if paper_only and mode == "real":
+        if (paper_only or real_capability_refused is not None) and mode == "real":
             continue
         active_bl = {}
         for t, exp in bl_dict.items():
@@ -1124,6 +1605,10 @@ async def manage_swarm():
     running_bots = await get_running_bots_info()
     if paper_only:
         running_bots = {k: v for k, v in running_bots.items() if k.startswith("p_")}
+    elif real_capability_refused is not None:
+        allowed_real_key = f"r_{real_owner['ticker']}" if real_owner is not None else None
+        running_bots = {k: v for k, v in running_bots.items()
+                        if k.startswith("p_") or k == allowed_real_key}
 
     # Дополняем кэш процессов "оздоровленными" тикерами, чтобы защитить их от PM2 latency
     for t in healed_tickers:
@@ -1144,11 +1629,28 @@ async def manage_swarm():
         if state_path.exists():
             try:
                 s_data = safe_load_json_sync(str(state_path), {})
-                if s_data.get("trailing_stop_triggered", False):
-                    logger.info(f"🧹 Reaper Guard: Deleting zombie PM2 process for {mode_prefix.upper()} {ticker} (TS Triggered)")
-                    await stop_bot(ticker, is_paper)
-                    running_bots.pop(key, None)
-            except Exception: pass
+            except Exception:
+                s_data = {}
+            if s_data.get("trailing_stop_triggered", False):
+                logger.info(f"🧹 Reaper Guard: Deleting zombie PM2 process for {mode_prefix.upper()} {ticker} (TS Triggered)")
+                if (not is_paper and real_owner is not None
+                        and ticker == real_owner.get("ticker")):
+                    if await _attempt_existing_real_owner_stop(
+                            real_owner, "trailing stop state", config):
+                        live_swarm = config.get("live_swarm", [])
+                        if ticker in live_swarm:
+                            live_swarm.remove(ticker)
+                            config["live_swarm"] = live_swarm
+                    real_owner = None
+                else:
+                    try:
+                        await stop_bot(ticker, is_paper)
+                    except Exception:
+                        pass
+                running_bots.pop(key, None)
+
+    if real_owner is not None:
+        await _reconcile_existing_real_owner(connector, real_owner)
 
     logger.info("Running ticker scanner (Min Vol: %.2fM)...", scanner_min_volume(config)/1e6)
     try:
@@ -1321,7 +1823,8 @@ async def manage_swarm():
             ready_pool.append(ticker)
 
     ready_pool.sort(key=lambda x: perf_map.get(x, {}).get('sort_eff', -float('inf')), reverse=True)
-    max_real_slots = max(0, config.get("max_bots", 10) - config.get("paper_mode_bots", 9))
+    max_real_slots = max(
+        0, config.get("max_bots", 10) - config.get("paper_mode_bots", 9))
 
     # Sophisticated substitution logic: hysteresis, profit protection, and score cushion
     # current_real_tickers is already strictly filtered from bl_real above
@@ -1329,6 +1832,17 @@ async def manage_swarm():
 
     # 1. Start with currently running bots
     target_real_bots = list(current_real_tickers)
+    if real_capability_refused is not None:
+        existing_live = set(config.get("live_swarm") or [])
+        if real_owner is not None:
+            owner_ticker = real_owner.get("ticker")
+            if owner_ticker in bl_real:
+                target_real_bots = sorted(existing_live - {owner_ticker})
+            else:
+                target_real_bots = sorted(existing_live | {owner_ticker})
+        else:
+            target_real_bots = sorted(existing_live)
+        max_real_slots = len(target_real_bots)
 
     # 2. Identify candidates from incubator (ready_pool)
     # Candidates are those in ready_pool NOT currently running as REAL
@@ -1342,7 +1856,7 @@ async def manage_swarm():
             logger.info(f"✅ Filling empty REAL slot with {best_cand}")
 
     # 2. Evaluate replacing existing REAL bots with better candidates
-    if incubator_candidates:
+    if incubator_candidates and real_capability_refused is None:
         real_bots_scoring = []
         for t in current_real_tickers:
             p = perf_map.get(t, {})
@@ -1428,7 +1942,7 @@ async def manage_swarm():
     # 3.5. [Authoritative Cleanup] Close exchange positions for those not in live_swarm/whitelist,
     # even if PM2 process is missing (stray positions).
     real_whitelist = config.get("real_whitelist", [])
-    active_positions = {} if paper_only else await connector.get_positions()
+    active_positions = {} if not manage_real else await connector.get_positions()
     allowed_cleanup_tickers = set(target_real_bots).union(set(real_whitelist))
     stray_tickers = {key.split('_')[0] for key, position in active_positions.items()
                      if float(position.get("qty", 0)) != 0 and key.split('_')[0] not in allowed_cleanup_tickers}
@@ -1445,13 +1959,17 @@ async def manage_swarm():
         return
     await reconcile_swarm_state(final_incubator, "paper")
     real_cleanup_pool = list(set(target_real_bots).union(set(config.get("real_whitelist", []))))
-    if not paper_only:
+    if manage_real:
         await reconcile_swarm_state(real_cleanup_pool, "real")
 
     # Обновляем кэш процессов после тотальной зачистки орфанов
     running_bots = await get_running_bots_info()
     if paper_only:
         running_bots = {k: v for k, v in running_bots.items() if k.startswith("p_")}
+    elif real_capability_refused is not None:
+        allowed_real_key = f"r_{real_owner['ticker']}" if real_owner is not None else None
+        running_bots = {k: v for k, v in running_bots.items()
+                        if k.startswith("p_") or k == allowed_real_key}
     # Создаем мутабельное множество текущих запущенных ключей для исключения рассинхрона
     active_running_keys = set(running_bots.keys())
 
@@ -1466,13 +1984,20 @@ async def manage_swarm():
             active_running_keys.discard(key)
 
         if key.startswith("r_") and ticker not in target_real_bots:
-            if ticker in real_whitelist:
-                logger.info(f"🛡️ Whitelist Guard: {ticker} is not in target_real_bots but is explicitly whitelisted. Skipping termination.")
-                continue
+            if manage_real:
+                if ticker in real_whitelist:
+                    logger.info(f"🛡️ Whitelist Guard: {ticker} is not in target_real_bots but is explicitly whitelisted. Skipping termination.")
+                    continue
 
-            logger.info(f"🛑 Stopping Combat REAL process: {ticker} (Rolling back to pure paper tracking)")
-            await stop_bot(ticker, is_paper=False)
-            active_running_keys.discard(key)
+                logger.info(f"🛑 Stopping Combat REAL process: {ticker} (Rolling back to pure paper tracking)")
+                await stop_bot(ticker, is_paper=False)
+                active_running_keys.discard(key)
+            elif real_owner is not None and ticker == real_owner.get("ticker"):
+                if not await _attempt_existing_real_owner_stop(
+                        real_owner, "not in target swarm", config):
+                    target_real_bots = sorted(set(target_real_bots).union({ticker}))
+                real_owner = None
+                active_running_keys.discard(key)
 
     # Пауза для стабильности дескрипторов PM2
     await asyncio.sleep(1.5)
@@ -1489,18 +2014,34 @@ async def manage_swarm():
             active_running_keys.add(p_key) # Жестко фиксируем запуск локально
 
     # ЗАПУСК: Боевые боты (REAL) включаются ПАРАЛЛЕЛЬНО к бумажным
-    for ticker in target_real_bots:
-        r_key = f"r_{ticker}"
-        if r_key not in active_running_keys:
-            logger.info(f"🔥 [A] LAUNCHING PARALLEL COMBAT (REAL): {ticker}")
-            await start_bot(ticker, is_paper=False, config=config)
-            active_running_keys.add(r_key) # Жестко фиксируем запуск локально
+    if manage_real:
+        for ticker in target_real_bots:
+            r_key = f"r_{ticker}"
+            if r_key not in active_running_keys:
+                logger.info(f"🔥 [A] LAUNCHING PARALLEL COMBAT (REAL): {ticker}")
+                try:
+                    await start_bot(ticker, is_paper=False, config=config)
+                except ValueError as error:
+                    if str(error).startswith("REAL launch refused before registration/allocation/process start:"):
+                        logger.warning("REAL launch skipped by capability preflight: %s: %s", ticker, error)
+                        target_real_bots = [t for t in target_real_bots if t != ticker]
+                        continue
+                    from core.real_allocation import active_owner
+                    owner = active_owner(BASE_PATH)
+                    if ((owner and owner.get("ticker") == ticker)
+                            or read_real_stop_marker(CORE_PATH, ticker) is not None):
+                        logger.warning(
+                            "REAL launch refused: active owner/stop registration for %s: %s; "
+                            "cycle ends without config mutation", ticker, error)
+                        return
+                    raise
+                active_running_keys.add(r_key) # Жестко фиксируем запуск локально
 
     # 5. Сохранение конфига: СНАЧАЛА пишем целевой пул, ЗАТЕМ прогоняем через Invariant Gate
     config["live_swarm"] = sorted(target_real_bots)
 
     # --- [INVARIANT GATE] ---
-    if not paper_only:
+    if manage_real:
         await enforce_invariant_gate(connector, config)
     config["tickers"] = sorted(final_incubator)
     if paper_only and config.get("base_ticker") not in final_incubator:
@@ -1512,7 +2053,7 @@ async def manage_swarm():
     if "live_swarm" in config and isinstance(config["live_swarm"], set):
         config["live_swarm"] = sorted(config["live_swarm"])
 
-    await safe_save_json(CONFIG_PATH, config)
+    config = await _save_swarm_config(CONFIG_PATH, initial_config, config)
     await (await asyncio.create_subprocess_shell(
         "pm2 save", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
     )).wait()
@@ -1523,7 +2064,7 @@ async def manage_swarm():
     # After supervisor restart, PM2 may have lost processes but config still has
     # them in live_swarm. This detects missing processes and relaunches them.
     # -------------------------------------------------------------------------
-    if not paper_only:
+    if manage_real:
         await _ensure_real_bots_alive(config)
 
 

@@ -27,6 +27,7 @@ class BinanceConnectorMock:
     async def get_commission_rates(self, symbol):
         return {"makerCommissionRate": "0.0002", "takerCommissionRate": "0.0004"}
     async def get_margin_ratio(self): return {"margin_ratio": 10.0}
+    async def get_conditional_orders(self): return []
     async def verify_connection(self): pass
 
 # Подмена URL на уровне класса для обхода блокировок в РФ (до инициализации)
@@ -238,6 +239,10 @@ class BinanceConnector:
     @retry_on_network_error(retries=3, delay=2.0)
     async def get_open_orders(self):
         return await asyncio.to_thread(self.futures_client.futures_get_open_orders)
+
+    @retry_on_network_error(retries=3, delay=2.0)
+    async def get_conditional_orders(self):
+        return await asyncio.to_thread(self.futures_client.futures_get_open_algo_orders)
 
     @retry_on_network_error(retries=3, delay=2.0)
     async def get_margin_ratio(self) -> Dict[str, float]:

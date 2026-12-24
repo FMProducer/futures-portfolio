@@ -3,7 +3,7 @@ import json
 import os
 import sqlite3
 import hashlib
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import wraps
 from threading import RLock, get_ident
@@ -240,11 +240,35 @@ def migrate(config_path, config, db):
     _atomic_save_json(config_path, config)
 
 
-def settle(config_path, mode, symbol, event):
+@contextmanager
+def _owner_guard(owner_ledger, expected_owner):
+    # Hold the allocation writer lock through both the receipt commit and config projection.
+    if (not isinstance(expected_owner, dict) or not expected_owner.get("id")
+            or not owner_ledger or not os.path.isfile(owner_ledger)):
+        raise ValueError("REAL active owner ledger unavailable before funding settlement")
+    db = sqlite3.connect(owner_ledger, timeout=30)
+    try:
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT proof FROM allocations WHERE active=1").fetchone()
+        except sqlite3.Error as error:
+            raise ValueError("REAL active owner cannot be verified before funding settlement") from error
+        if not row or json.loads(row[0]) != expected_owner:
+            raise ValueError("REAL active owner changed before funding settlement")
+        yield
+    finally:
+        db.rollback()
+        db.close()
+
+
+def settle(config_path, mode, symbol, event, *, expected_owner=None, owner_ledger=None):
     from core.funding import reserve_funding
     key = "paper_account_free_margin" if mode == "paper" else "cash_reserve_usdt"
     identity = f"{mode}:{symbol}:{event.event_id}"
-    with FileLock(os.path.abspath(config_path) + ".lock", timeout=30):
+    if expected_owner is not None and mode != "real":
+        raise ValueError("REAL owner binding requires REAL settlement")
+    guard = _owner_guard(owner_ledger, expected_owner) if expected_owner is not None else nullcontext()
+    with FileLock(os.path.abspath(config_path) + ".lock", timeout=30), guard:
         recover_projection(config_path)
         with open(config_path, encoding="utf-8") as handle:
             config = json.load(handle)

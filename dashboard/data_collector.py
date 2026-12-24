@@ -17,6 +17,7 @@ import time
 import os
 import subprocess
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -69,6 +70,149 @@ def _find_state_files(mode: str) -> list[str]:
     return [f.stem.replace(f"{mode}_state_", "") for f in files]
 
 
+def _active_real_owner_tickers() -> set:
+    """Read active REAL owner tickers from the SQLite ledger (mode=ro, best effort)."""
+    ledger = STATE_PATH / "real_budget.sqlite"
+    if not ledger.is_file():
+        return set()
+    try:
+        with closing(sqlite3.connect(ledger.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db, db:
+            rows = db.execute("SELECT proof FROM allocations WHERE active=1").fetchall()
+        tickers = set()
+        for (raw,) in rows:
+            proof = json.loads(raw) if raw else None
+            if isinstance(proof, dict) and isinstance(proof.get("ticker"), str) and proof["ticker"]:
+                tickers.add(proof["ticker"])
+        return tickers
+    except Exception:
+        return set()
+
+
+def _real_tickers() -> list[str]:
+    """Union of existing REAL snapshots and active SQLite REAL owners."""
+    return sorted(set(_find_state_files("real")) | _active_real_owner_tickers())
+
+
+def _read_real_stop_marker(ticker: str) -> Optional[dict]:
+    path = STATE_PATH / f"operator_stop_{ticker}.json"
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("stop marker is not an object")
+    return data
+
+
+def _real_ledger_rows() -> list[dict]:
+    ledger = STATE_PATH / "real_budget.sqlite"
+    if not ledger.is_file():
+        raise ValueError("REAL ledger missing")
+    with closing(sqlite3.connect(ledger.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db, db:
+        rows = db.execute("SELECT id, active, proof, closed FROM allocations").fetchall()
+    parsed = []
+    for row_id, active, proof_raw, closed_raw in rows:
+        if active not in (0, 1):
+            raise ValueError("invalid REAL active flag")
+        proof = json.loads(proof_raw) if proof_raw else None
+        closed = json.loads(closed_raw) if closed_raw else None
+        if not isinstance(proof, dict) or proof.get("id") != row_id or not isinstance(proof.get("ticker"), str):
+            raise ValueError("invalid REAL allocation proof")
+        if closed is not None and not isinstance(closed, dict):
+            raise ValueError("invalid REAL terminal receipt")
+        parsed.append({"id": row_id, "active": active, "proof": proof, "closed": closed})
+    return parsed
+
+
+def _flat_positions(wallet: dict, ticker: str) -> bool:
+    if not isinstance(wallet, dict) or wallet.get("base_ticker") != ticker:
+        return False
+    positions = wallet.get("positions")
+    if not isinstance(positions, dict) or f"{ticker}_LONG" not in positions or f"{ticker}_SHORT" not in positions:
+        return False
+    try:
+        return all(math.isfinite(float(value)) and float(value) == 0 for value in positions.values())
+    except (TypeError, ValueError):
+        return False
+
+
+def _real_terminal_state(state: dict, ticker: str, proof: dict) -> bool:
+    if not isinstance(state, dict) or state.get("base_ticker") != ticker:
+        return False
+    live_funding = state.get("live_funding")
+    if (not isinstance(live_funding, dict) or live_funding.get("allocation") != proof
+            or live_funding.get("blocked") or state.get("startup_blocked")):
+        return False
+    live_close = state.get("live_close")
+    return (state.get("trailing_stop_triggered") is True
+            and isinstance(live_close, dict) and live_close.get("status") == "complete")
+
+
+def _classify_real(ticker: str, state: Optional[dict], shadow: Optional[dict]) -> tuple:
+    """Read-only REAL classification: active / closed / unknown."""
+    try:
+        rows = _real_ledger_rows()
+        active_rows = [row for row in rows if row["active"] == 1]
+        if len(active_rows) > 1:
+            return "unknown", "multiple active REAL owners"
+        marker = _read_real_stop_marker(ticker)
+    except Exception as error:
+        return "unknown", f"REAL ledger/marker unavailable: {type(error).__name__}"
+    if not isinstance(state, dict) or not isinstance(shadow, dict):
+        if active_rows and active_rows[0]["proof"].get("ticker") == ticker:
+            return "unknown", "active REAL owner snapshot missing"
+        return "unknown", "missing or invalid state/shadow snapshot"
+    if state.get("base_ticker") != ticker or shadow.get("base_ticker") != ticker:
+        return "unknown", "state/shadow ticker mismatch"
+    if not isinstance(shadow.get("positions"), dict):
+        return "unknown", "shadow positions missing"
+    live_funding = state.get("live_funding")
+    allocation = live_funding.get("allocation") if isinstance(live_funding, dict) else None
+    if not isinstance(allocation, dict) or allocation.get("ticker") != ticker:
+        return "unknown", "state allocation missing or ticker mismatch"
+    if active_rows and active_rows[0]["proof"].get("ticker") == ticker:
+        proof = active_rows[0]["proof"]
+        if marker is not None:
+            return "unknown", "stop marker present for active owner"
+        if (allocation != proof or live_funding.get("blocked") or state.get("startup_blocked")
+                or state.get("trailing_stop_triggered")
+                or (state.get("live_close") or {}).get("status") == "complete"):
+            return "unknown", "active owner/snapshot mismatch or terminal state"
+        return "active", ""
+    matches = [row for row in rows if row["active"] == 0 and row["proof"] == allocation]
+    if len(matches) != 1:
+        return "unknown", "matching closed owner receipt missing or ambiguous"
+    proof, closed = matches[0]["proof"], matches[0]["closed"]
+    if not isinstance(closed, dict):
+        return "unknown", "closed receipt missing terminal payload"
+    closed_at = closed.get("closed_at")
+    if type(closed_at) not in (int, float) or not math.isfinite(closed_at) or closed_at <= 0:
+        return "unknown", "closed receipt timestamp invalid"
+    closed_state, closed_wallet = closed.get("state"), closed.get("wallet")
+    if not _real_terminal_state(closed_state, ticker, proof):
+        return "unknown", "closed receipt state incomplete or not terminal"
+    if not _flat_positions(closed_wallet, ticker):
+        return "unknown", "closed receipt wallet not confirmed flat"
+    if str(closed.get("account_wallet")) != str(proof.get("account_wallet")):
+        return "unknown", "closed receipt account wallet mismatch"
+    if marker is None:
+        return "unknown", "closed stop marker missing"
+    if (marker.get("ticker") != ticker or marker.get("owner_id") != proof.get("id")
+            or marker.get("status") != "closed"):
+        return "unknown", "closed stop marker mismatch"
+    summary = marker.get("terminal_receipt")
+    if not isinstance(summary, dict):
+        return "unknown", "closed stop marker terminal receipt missing"
+    if (summary.get("id") != proof.get("id")
+            or summary.get("closed_at") != closed_at
+            or str(summary.get("account_wallet")) != str(closed.get("account_wallet"))):
+        return "unknown", "closed stop marker terminal receipt mismatch"
+    if not _real_terminal_state(state, ticker, proof):
+        return "unknown", "current state not terminal closed snapshot"
+    if not _flat_positions(shadow, ticker):
+        return "unknown", "current shadow positions not confirmed flat"
+    return "closed", ""
+
+
 def _parse_log_timestamp(line: str) -> Optional[datetime]:
     """Парсинг таймстампа из строки лога."""
     try:
@@ -104,21 +248,22 @@ def get_system_overview() -> dict:
     paper_tickers = _find_state_files("paper")
     if history.get("system"):
         paper_tickers = [t for t in paper_tickers if t in history["system"]["allocations"]]
-    real_tickers = _find_state_files("real")
+    real_tickers = _real_tickers()
 
     # Собираем данные по каждому тикеру
     paper_bots = []
     for t in paper_tickers:
         paper_bots.append(_get_ticker_summary(t, "paper"))
 
-    real_bots = []
-    for t in real_tickers:
-        real_bots.append(_get_ticker_summary(t, "real"))
+    real_entries = [_get_ticker_summary(t, "real") for t in real_tickers]
+    real_bots = [b for b in real_entries if b.get("classification") in ("active", "unknown")]
+    closed_real_bots = [b for b in real_entries if b.get("classification") == "closed"]
+    active_real_bots = [b for b in real_entries if b.get("classification") == "active"]
 
-    # Агрегированные метрики
-    total_tpv = sum(b.get("tpv", 0) for b in real_bots)
-    total_pnl = sum(b.get("pnl", 0) for b in real_bots)
-    total_initial = sum(b.get("initial_capital", 0) for b in real_bots)
+    # Агрегированные метрики — только proven active REAL; closed в истории, unknown в warnings.
+    total_tpv = sum(b.get("tpv", 0) for b in active_real_bots)
+    total_pnl = sum(b.get("pnl", 0) for b in active_real_bots)
+    total_initial = sum(b.get("initial_capital", 0) for b in active_real_bots)
 
     # Supervisor статус
     supervisor_status = "offline"
@@ -132,7 +277,9 @@ def get_system_overview() -> dict:
         "supervisor": supervisor_status,
         "summary": {
             "paper_count": len(paper_bots),
-            "real_count": len(real_bots),
+            "real_count": len(active_real_bots),
+            "real_closed_count": len(closed_real_bots),
+            "real_unknown_count": sum(1 for b in real_entries if b.get("classification") == "unknown"),
             "total_tpv": round(total_tpv, 2),
             "total_pnl": round(total_pnl, 2),
             "total_initial": round(total_initial, 2),
@@ -144,6 +291,7 @@ def get_system_overview() -> dict:
         "paper_history": history,
         "paper_curve": curve,
         "real_bots": real_bots,
+        "closed_real_bots": closed_real_bots,
         "pm2_processes": pm2_procs,
         "alerts": _get_alerts(paper_bots, real_bots, pm2_procs),
     }
@@ -155,6 +303,25 @@ def _get_ticker_summary(ticker: str, mode: str) -> dict:
     shadow = _read_json(STATE_PATH / (f"paper_shadow_{ticker}.json" if mode == "paper" else f"shadow_state_{ticker}.json"))
 
     if not state:
+        if mode == "real":
+            classification, reason = _classify_real(ticker, None, shadow)
+            positions = shadow.get("positions", {}) if isinstance(shadow, dict) else {}
+            return {
+                "ticker": ticker,
+                "mode": mode,
+                "status": "unknown",
+                "tpv": 0.0,
+                "initial_capital": 0.0,
+                "pnl": 0.0,
+                "pnl_pct": 0.0,
+                "cycles": 0,
+                "heartbeat_ok": False,
+                "heartbeat_age_sec": None,
+                "positions": positions,
+                "last_update": "",
+                "classification": classification,
+                "classification_reason": reason,
+            }
         return {"ticker": ticker, "mode": mode, "status": "no_state"}
 
     tpv = state.get("last_tpv", state.get("tpv", 0))
@@ -165,20 +332,31 @@ def _get_ticker_summary(ticker: str, mode: str) -> dict:
 
     # Heartbeat
     heartbeat_ok, heartbeat_age = _check_heartbeat(ticker, mode, state)
+    classification, reason = None, ""
 
     # Статус
-    status = "ok"
-    if not heartbeat_ok:
-        status = "stale"
-    if state.get("pnl_guard_active"):
-        status = "pnl_guard"
+    if mode == "real":
+        classification, reason = _classify_real(ticker, state, shadow)
+        status = "active" if classification == "active" else classification
+        if classification == "closed":
+            heartbeat_ok, heartbeat_age = False, None
+        elif classification == "active":
+            status = "stale" if not heartbeat_ok else "ok"
+            if state.get("pnl_guard_active"):
+                status = "pnl_guard"
+    else:
+        status = "ok"
+        if not heartbeat_ok:
+            status = "stale"
+        if state.get("pnl_guard_active"):
+            status = "pnl_guard"
 
     # Позиции из shadow
     positions = {}
     if shadow:
         positions = shadow.get("positions", shadow.get("pos", {}))
 
-    return {
+    result = {
         "ticker": ticker,
         "mode": mode,
         "status": status,
@@ -192,6 +370,10 @@ def _get_ticker_summary(ticker: str, mode: str) -> dict:
         "positions": positions,
         "last_update": state.get("last_update", state.get("timestamp", "")),
     }
+    if mode == "real":
+        result["classification"] = classification
+        result["classification_reason"] = reason
+    return result
 
 
 def _check_heartbeat(ticker: str, mode: str, state: dict) -> tuple:
@@ -251,6 +433,16 @@ def _get_alerts(paper_bots: list, real_bots: list, pm2_procs: list) -> list:
 
     # Real bots
     for bot in real_bots:
+        if bot.get("classification") == "unknown":
+            alerts.append({
+                "level": "warning",
+                "message": (
+                    f"REAL {bot['ticker']}: classification unknown "
+                    f"({bot.get('classification_reason', 'unconfirmed')})"
+                ),
+            })
+        if bot.get("classification") != "active":
+            continue
         if bot.get("status") == "stale":
             alerts.append({
                 "level": "warning",
@@ -278,9 +470,6 @@ def get_ticker_details(mode: str, ticker: str) -> dict:
     state = _read_json(STATE_PATH / f"{mode}_state_{ticker}.json")
     shadow = _read_json(STATE_PATH / (f"paper_shadow_{ticker}.json" if mode == "paper" else f"shadow_state_{ticker}.json"))
 
-    if not state:
-        return {"error": f"State file not found for {mode}/{ticker}"}
-
     # PM2 процесс
     pm2_proc = None
     pm2_name = f"{mode}-{ticker.removesuffix('USDT').lower()}"
@@ -289,13 +478,29 @@ def get_ticker_details(mode: str, ticker: str) -> dict:
             pm2_proc = p
             break
 
+    if not state:
+        if mode != "real" or ticker not in _active_real_owner_tickers():
+            return {"error": f"State file not found for {mode}/{ticker}"}
+        classification, reason = _classify_real(ticker, None, shadow)
+        return {
+            "ticker": ticker,
+            "mode": mode,
+            "state": state,
+            "shadow": shadow,
+            "pm2": pm2_proc,
+            "heartbeat": {"ok": False, "age_sec": None},
+            "log_tail": get_log_tail(mode, ticker, 150).get("lines", []),
+            "classification": classification,
+            "classification_reason": reason,
+            "warning": f"REAL classification unknown: {reason}",
+        }
+
     # Heartbeat
     hb_ok, hb_age = _check_heartbeat(ticker, mode, state)
 
     # Последние записи лога
     log_tail = get_log_tail(mode, ticker, 150).get("lines", [])
-
-    return {
+    result = {
         "ticker": ticker,
         "mode": mode,
         "state": state,
@@ -304,33 +509,48 @@ def get_ticker_details(mode: str, ticker: str) -> dict:
         "heartbeat": {"ok": hb_ok, "age_sec": hb_age},
         "log_tail": log_tail,
     }
+    if mode == "real":
+        classification, reason = _classify_real(ticker, state, shadow)
+        result["classification"] = classification
+        result["classification_reason"] = reason
+        if classification == "closed":
+            result["heartbeat"] = {"ok": False, "age_sec": None}
+        if classification == "unknown":
+            result["warning"] = f"REAL classification unknown: {reason}"
+    return result
 
 
 # ─── History ──────────────────────────────────────────────────
 
 
 def get_history_data() -> dict:
-    """Исторические данные — PnL по дням из state-файлов."""
-    # Собираем текущие значения всех real ботов
-    real_tickers = _find_state_files("real")
+    """Исторические данные: closed и missing-snapshot REAL сохраняются с классификацией."""
+    # Собираем текущие значения всех real ботов (union snapshots и active owners)
+    real_tickers = _real_tickers()
     history = []
 
     for t in real_tickers:
         state = _read_json(STATE_PATH / f"real_state_{t}.json")
+        shadow = _read_json(STATE_PATH / f"shadow_state_{t}.json")
+        classification, reason = _classify_real(t, state, shadow)
         if state:
             tpv = state.get("last_tpv", state.get("tpv", 0))
             initial = state.get("initial_tpv", state.get("initial_capital", 0))
             pnl = state.get("last_profit", tpv - initial if initial else 0)
-            history.append({
-                "ticker": t,
-                "date": datetime.now().strftime("%Y-%m-%d"),
-                "tpv": round(tpv, 2),
-                "initial": round(initial, 2),
-                "pnl": round(pnl, 2),
-                "pnl_pct": round(
-                    (pnl / initial * 100) if initial > 0 else 0, 2
-                ),
-            })
+        else:
+            tpv, initial, pnl = 0, 0, 0
+        history.append({
+            "ticker": t,
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "tpv": round(tpv, 2),
+            "initial": round(initial, 2),
+            "pnl": round(pnl, 2),
+            "pnl_pct": round(
+                (pnl / initial * 100) if initial > 0 else 0, 2
+            ),
+            "classification": classification,
+            "classification_reason": reason,
+        })
 
     return {"history": history, "timestamp": datetime.now().isoformat()}
 

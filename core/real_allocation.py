@@ -11,6 +11,10 @@ from uuid import uuid4
 from core import funding
 
 
+class OwnerChangedError(RuntimeError):
+    pass
+
+
 def account_key(connector):
     key = connector.api_key
     if not isinstance(key, str) or not key or key == 'YOUR_API_KEY':
@@ -56,6 +60,30 @@ def validate(root, proof, ticker, key):
         raise ValueError('REAL allocation is not the active confirmed owner')
 
 
+def active_owner(root):
+    """Return the active REAL allocation proof, if any, without writing."""
+    ledger = Path(root)/'core/real_budget.sqlite'
+    if not ledger.is_file():
+        return None
+    with closing(sqlite3.connect(f"file:{ledger.as_posix()}?mode=ro", uri=True)) as db, db:
+        row = db.execute('SELECT proof FROM allocations WHERE active=1').fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def allocation_receipt(root, allocation_id):
+    """Read one allocation row and its terminal receipt without writing."""
+    ledger = Path(root)/'core/real_budget.sqlite'
+    if not ledger.is_file():
+        return None
+    with closing(sqlite3.connect(f"file:{ledger.as_posix()}?mode=ro", uri=True)) as db, db:
+        row = db.execute('SELECT id,active,proof,closed FROM allocations WHERE id=?',
+                         (allocation_id,)).fetchone()
+    if not row:
+        return None
+    return {"id": row[0], "active": row[1], "proof": json.loads(row[2]),
+            "closed": json.loads(row[3]) if row[3] else None}
+
+
 def reconcile(root, source, state, wallet, actual_wallet, key):
     proof = source['allocation']
     validate(root, proof, state['base_ticker'], key)
@@ -69,15 +97,30 @@ def reconcile(root, source, state, wallet, actual_wallet, key):
         raise ValueError('Shared REAL wallet has unexplained cashflows; reconciliation required')
 
 
-async def retire(connector, root, actual_wallet):
+async def retire(connector, root, actual_wallet, *, expected_owner_id=None, expected_proof=None):
     ledger = Path(root)/'core/real_budget.sqlite'
     if not ledger.exists():
         return
-    with closing(sqlite3.connect(f'file:{ledger.as_posix()}?mode=ro', uri=True)) as db, db:
-        row = db.execute('SELECT proof FROM allocations WHERE active=1').fetchone()
-    if not row:
+    def read_active():
+        with closing(sqlite3.connect(f'file:{ledger.as_posix()}?mode=ro', uri=True)) as db, db:
+            row = db.execute('SELECT proof FROM allocations WHERE active=1').fetchone()
+        return json.loads(row[0]) if row else None
+
+    proof = read_active()
+    if proof is None:
+        if expected_owner_id is not None or expected_proof is not None:
+            raise ValueError('REAL active owner changed or missing before retire')
         return
-    proof = json.loads(row[0])
+    if expected_owner_id is not None and proof.get('id') != expected_owner_id:
+        raise ValueError('REAL active owner id changed before retire')
+    if expected_proof is not None and proof != expected_proof:
+        raise ValueError('REAL active owner proof changed before retire')
+
+    def require_same_owner():
+        current = read_active()
+        if current is None or current.get('id') != proof.get('id') or current != proof:
+            raise OwnerChangedError('REAL active owner changed during retire')
+
     ticker = proof['ticker']
     sp, wp = Path(root)/f'core/real_state_{ticker}.json', Path(root)/f'core/shadow_state_{ticker}.json'
     if not sp.is_file() or not wp.is_file():
@@ -94,40 +137,59 @@ async def retire(connector, root, actual_wallet):
     _, halt = funding.load_funding_state(state, config_path=str(Path(root)/'config.json'))
     journal = None
     reserve_after = None
+    require_same_owner()
     try:
+        require_same_owner()
         journal = await funding.poll_live_funding(connector, state, ticker, int(time.time()*1000), config_path=str(Path(root)/'config.json'))
+        require_same_owner()
         for event in journal.get_received():
+            require_same_owner()
             import asyncio
             receipt = await asyncio.to_thread(funding.settle_funding_reserve,
-                str(Path(root)/'config.json'), 'real', ticker, event)
+                str(Path(root)/'config.json'), 'real', ticker, event,
+                expected_owner=proof, owner_ledger=str(ledger))
+            require_same_owner()
             result = funding.apply_funding_paper(event.signed_amount, wallet, state, receipt)
             reserve_after = receipt['current_reserve']
             journal.mark_applied(event.event_id)
             if result['shortfall']:
                 raise ValueError('Closed REAL owner has an external funding reserve shortfall')
+        require_same_owner()
         if amount(state.get('virt_debt', 0)) < 0:
             raise ValueError('Closed REAL owner has a funding shortfall')
         state['last_tpv'] = float(amount(wallet['balance'])+amount(state.get('siphoning_reserve', 0)))
         state['last_profit'] = state['last_tpv']-float(state['initial_tpv'])
         state['total_pnl_pct'] = state['last_profit']/float(state['initial_tpv'])*100
+        require_same_owner()
         funding.save_funding_boundary(str(sp), str(wp), state, wallet, journal, halt)
         actual = await connector.get_usdt_account()
+        require_same_owner()
         if amount(actual['wallet']) != amount(actual_wallet):
             raise ValueError('Account changed during REAL handover')
         reconcile(root, source, state, wallet, actual['wallet'], account_key(connector))
+    except OwnerChangedError:
+        raise
     except Exception as error:
+        if read_active() != proof:
+            raise OwnerChangedError('REAL active owner changed during retire') from error
         if journal is None:
             journal, halt = funding.load_funding_state(state, config_path=str(Path(root)/'config.json'))
         source['blocked'] = str(error)
         state['startup_blocked'] = True
         funding.save_funding_boundary(str(sp), str(wp), state, wallet, journal, halt)
         raise
+    require_same_owner()
     with closing(sqlite3.connect(ledger)) as db, db:
         db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT proof FROM allocations WHERE active=1').fetchone()
+        if not row or json.loads(row[0]) != proof:
+            db.rollback()
+            raise OwnerChangedError('REAL owner changed during handover')
         closed = json.dumps(dict(state=state, wallet=wallet, account_wallet=actual['wallet'], closed_at=time.time()))
         result = db.execute('UPDATE allocations SET active=0,closed=? WHERE id=? AND active=1', (closed, proof['id']))
         if result.rowcount != 1:
-            raise ValueError('REAL owner changed during handover')
+            db.rollback()
+            raise OwnerChangedError('REAL owner changed during handover')
         db.commit()
     return reserve_after
 

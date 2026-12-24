@@ -321,12 +321,15 @@ def reserve_funding(signed_amount, reserve):
             "shortfall": str(shortfall)}
 
 
-def settle_funding_reserve(config_path, mode, symbol, event):
+def settle_funding_reserve(config_path, mode, symbol, event, *, expected_owner=None, owner_ledger=None):
     """Persist a shared-account settlement once, before committing the bot journal."""
     if mode not in ("paper", "real") or not symbol or not event.event_id:
         raise ValueError("Funding settlement requires mode, symbol and event identity")
+    if expected_owner is not None and mode != "real":
+        raise ValueError("REAL owner binding requires REAL settlement")
     from core.funding_store import settle
-    return settle(config_path, mode, symbol, event)
+    return settle(config_path, mode, symbol, event,
+                  expected_owner=expected_owner, owner_ledger=owner_ledger)
 
 
 def apply_funding_paper(signed_amount: Decimal, paper_wallet: Dict,
