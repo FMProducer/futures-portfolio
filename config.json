@@ -42,8 +42,8 @@
   "portfolios": [
     {
       "name": "SyntheticMarketNeutral",
-      "initial_capital": 22.0,
-      "cash_reserve_usdt": 230.0,
+      "initial_capital": 28.0,
+      "cash_reserve_usdt": 224.0,
       "paper_initial_capital": 1000.0,
       "paper_account_free_margin": 250000,
       "paper_min_free_margin_pct": 15.0,
