@@ -1,6 +1,8 @@
 """Исполнение ордеров на Binance Futures (Hedge Mode)."""
 import logging
 import asyncio
+import json
+import time
 from copy import deepcopy
 from uuid import uuid4
 from typing import Dict, Optional, Tuple, Any, List, TYPE_CHECKING
@@ -436,6 +438,156 @@ class PortfolioExecutor:
             logger.error(f"Order FAILED for {symbol}: {e}")
             logger.error(traceback.format_exc())
             return {"status": "ERROR", "message": str(e) if str(e) else f"Unknown error of type {type(e).__name__}", "trade_pnl": 0.0, "commission": 0.0}
+
+    async def execute_manual_market_leg(self, *, symbol: str, leg: str, side: str,
+                                        qty: Any, step_size: Any, min_notional: Any,
+                                        client_order_id: str, price: Any,
+                                        price_tick: Any = None,
+                                        expected_taker_rate: Any = None,
+                                        reduce_only: bool = False) -> Dict:
+        """Submit one explicitly admitted practical MANUAL MARKET leg without retry."""
+        from core import manual_market
+
+        def unknown(message, **extra):
+            out = {"status": "UNKNOWN", "client_order_id": client_order_id,
+                   "requested_qty": str(quantity), "message": message}
+            out.update(extra)
+            return out
+
+        try:
+            requested = Decimal(str(qty))
+            step = Decimal(str(step_size))
+            minimum = Decimal(str(min_notional))
+            expected_price = Decimal(str(price))
+            tick = Decimal(str(price_tick)) if price_tick is not None else Decimal("0.00000001")
+        except (InvalidOperation, TypeError, ValueError) as error:
+            return {"status": "SKIPPED", "message": f"Invalid manual MARKET bounds: {error}"}
+        if (not requested.is_finite() or requested <= 0 or not step.is_finite() or step <= 0
+                or not minimum.is_finite() or minimum < 0 or not expected_price.is_finite()
+                or expected_price <= 0 or not tick.is_finite() or tick <= 0):
+            return {"status": "SKIPPED", "message": "Invalid manual MARKET bounds"}
+        expected_side = (("SELL" if leg == "LONG" else "BUY") if reduce_only
+                         else ("BUY" if leg == "LONG" else "SELL" if leg == "SHORT" else None))
+        if leg not in ("LONG", "SHORT") or side != expected_side:
+            return {"status": "SKIPPED", "message": "Invalid manual MARKET leg/side"}
+        quantity = (requested / step).to_integral_value(rounding="ROUND_FLOOR") * step
+        if quantity <= 0 or quantity * expected_price < minimum:
+            return {"status": "SKIPPED", "message": "Manual MARKET quantity violates LOT/min_notional"}
+        if not isinstance(client_order_id, str) or not client_order_id or len(client_order_id) > 36:
+            return {"status": "SKIPPED", "message": "Invalid manual MARKET client_order_id"}
+        taker = None
+        if expected_taker_rate is not None:
+            try:
+                taker = Decimal(str(expected_taker_rate))
+            except (InvalidOperation, TypeError, ValueError):
+                return {"status": "SKIPPED", "message": "Invalid manual MARKET taker rate"}
+            if not taker.is_finite() or taker < 0 or taker >= 1:
+                return {"status": "SKIPPED", "message": "Invalid manual MARKET taker rate"}
+        params = {
+            "symbol": symbol, "side": side, "type": "MARKET",
+            "quantity": format(quantity, "f"), "positionSide": leg,
+            "newClientOrderId": client_order_id, "newOrderRespType": "RESULT",
+        }
+        submitted_at_ms = int(time.time() * 1000)
+        try:
+            response = await asyncio.to_thread(
+                self.connector.futures_client.futures_create_order, **params)
+        except Exception as error:
+            return unknown(f"MARKET submission outcome unknown; no repeat: {error}")
+        now_ms = int(time.time() * 1000)
+        facts, error = manual_market.validate_market_order_payload(
+            response, symbol=symbol, side=side, leg=leg, requested_qty=quantity,
+            client_order_id=client_order_id, previous=None,
+            submitted_at_ms=submitted_at_ms, now_ms=now_ms, require_client_id=True)
+        if error is not None:
+            safe_response = None
+            if isinstance(response, dict):
+                try:
+                    safe_response = json.loads(json.dumps(response, default=str))
+                except Exception:
+                    safe_response = None
+            return unknown(f"MARKET create response unverified; no repeat: {error}",
+                           response=safe_response, submitted_at_ms=submitted_at_ms)
+        order_id = facts["order_id"]
+        if facts["status"] in ("NEW", "PARTIALLY_FILLED"):
+            try:
+                current = await self.connector.get_order_status(symbol, order_id)
+            except Exception as error:
+                return unknown(
+                    f"MARKET status unavailable; no repeat: {error}", order_id=order_id,
+                    reported_executed=str(facts["executed"]),
+                    reported_avg_price=str(facts["avg_price"]),
+                    submitted_at_ms=submitted_at_ms)
+            now_ms = int(time.time() * 1000)
+            verified, error = manual_market.validate_market_order_payload(
+                current, symbol=symbol, side=side, leg=leg, requested_qty=quantity,
+                client_order_id=client_order_id, previous=facts,
+                submitted_at_ms=submitted_at_ms, now_ms=now_ms,
+                require_client_id=False)
+            if error is not None or verified["status"] in ("NEW", "PARTIALLY_FILLED"):
+                return unknown(
+                    f"MARKET execution not terminal/confirmed; no repeat: {error or verified['status']}",
+                    order_id=order_id, reported_executed=str(facts["executed"]),
+                    reported_avg_price=str(facts["avg_price"]),
+                    submitted_at_ms=submitted_at_ms)
+            facts = verified
+        executed = facts["executed"]
+        if executed <= 0:
+            return unknown(
+                "MARKET order confirmed zero executed quantity; reconciliation required",
+                order_id=order_id, reported_status=facts["status"],
+                submitted_at_ms=submitted_at_ms)
+        try:
+            trades = await self.connector.get_order_trades(symbol, order_id)
+        except Exception as error:
+            return unknown(
+                f"MARKET trades unavailable; no repeat: {error}", order_id=order_id,
+                reported_executed=str(executed),
+                reported_avg_price=str(facts["avg_price"]),
+                submitted_at_ms=submitted_at_ms)
+        if not isinstance(trades, list) or not trades:
+            return unknown(
+                "MARKET trades missing; no repeat", order_id=order_id,
+                reported_executed=str(executed),
+                reported_avg_price=str(facts["avg_price"]),
+                submitted_at_ms=submitted_at_ms)
+        now_ms = int(time.time() * 1000)
+        try:
+            validated = manual_market.validate_market_trades(
+                trades, symbol=symbol, side=side, leg=leg, order_id=order_id,
+                executed_qty=executed, order_avg_price=facts["avg_price"],
+                expected_taker_rate=taker, submitted_at_ms=submitted_at_ms,
+                now_ms=now_ms, price_tick=tick,
+                order_cum_quote=facts.get("cum_quote"))
+        except Exception as error:
+            return unknown(
+                f"MARKET trade facts unverified; no repeat: {error}",
+                order_id=order_id, reported_executed=str(executed),
+                reported_avg_price=str(facts["avg_price"]),
+                submitted_at_ms=submitted_at_ms)
+        return {
+            "status": "CONFIRMED", "order_id": order_id,
+            "client_order_id": client_order_id,
+            "symbol": symbol, "leg": leg, "side": side,
+            "requested_qty": str(quantity),
+            "executed_qty": str(validated["total_qty"]),
+            "avg_price": str(facts["avg_price"]),
+            "weighted_trade_price": str(validated["weighted_price"]),
+            "quote": str(validated["total_quote"]),
+            "commission": str(validated["total_fee"]),
+            "commission_asset": "USDT",
+            "realized_pnl": str(validated["total_realized"]),
+            "trade_ids": validated["trade_ids"], "trades": validated["trades"],
+            "partial": executed < quantity,
+            "reported_status": facts["status"],
+            "submitted_at_ms": submitted_at_ms, "validated_at_ms": now_ms,
+            "order_time_ms": facts.get("order_time_ms"),
+            "order_cum_quote": (str(facts.get("cum_quote"))
+                                if facts.get("cum_quote") is not None else None),
+            "price_tick": str(tick),
+            "taker_rate": (str(taker) if taker is not None else None),
+            "financials_confirmed": True, "execution_pending": False,
+        }
 
     async def execute_limit_with_fallback(self, symbol: str, qty: Any, side: str,
                                            step_size: Any = Decimal('0'), reduce_only: bool = False,
@@ -988,7 +1140,7 @@ class PortfolioExecutor:
 
         return res["status"] in ["SUCCESS", "SUCCESS_LIMIT", "SUCCESS_FALLBACK"]
 
-    async def _execute_single_action(self, action: Dict[str, Any], price: float, paper_mode: bool, portfolio_cfg: Dict[str, Any], step_sizes: Dict[str, float], paper_state: Optional[Dict] = None, mid_prices: Optional[Dict[str, Decimal]] = None) -> Dict[str, Any]:
+    async def _execute_single_action(self, action: Dict[str, Any], price: float, paper_mode: bool, portfolio_cfg: Dict[str, Any], step_sizes: Dict[str, float], paper_state: Optional[Dict] = None, mid_prices: Optional[Dict[str, Decimal]] = None, manual_market_admission: Optional[Dict] = None) -> Dict[str, Any]:
         """Внутренний метод для выполнения одного действия (для gather).
         B7 FIX: mid_prices — dict {base_symbol: mid_price} для симметричного qty.
         """
@@ -1104,6 +1256,9 @@ class PortfolioExecutor:
             }
         else:
             # Real mode
+            from core import manual_market
+            manual_ok = manual_market.admission_valid(
+                manual_market_admission, self.connector, base_symbol)
             async with self.semaphore:
                 limit_enabled, limit_offset, limit_timeout = self.get_limit_order_params(portfolio_cfg)
                 if limit_enabled:
@@ -1116,7 +1271,7 @@ class PortfolioExecutor:
                         "trade_pnl": 0.0, "financials_confirmed": False,
                         "execution_pending": False, "reduce_only": reduce_only,
                     }
-                if "cash_budget" in action:
+                if "cash_budget" in action and not manual_ok:
                     # No production MARKET pre-submit cumulative price/fee/quantity bound.
                     message = (
                         "REAL ordinary reduce blocked: no provable MARKET pre-submit price/fee/quantity bound"
@@ -1131,7 +1286,7 @@ class PortfolioExecutor:
                         "trade_pnl": 0.0, "financials_confirmed": False,
                         "execution_pending": False, "reduce_only": reduce_only,
                     }
-                if not reduce_only:
+                if not reduce_only and not manual_ok:
                     # Direct non-cash REAL increase is not an admitted emergency close path.
                     return {
                         "status": "SKIPPED",
@@ -1141,6 +1296,176 @@ class PortfolioExecutor:
                         "trade_pnl": 0.0, "financials_confirmed": False,
                         "execution_pending": False, "reduce_only": reduce_only,
                     }
+                if manual_ok:
+                    try:
+                        manual_market.reverify_manual_increase_admission(
+                            manual_market_admission, self.connector, base_symbol, action=action)
+                    except Exception as error:
+                        return {
+                            "status": "SKIPPED",
+                            "message": f"Manual admission recheck failed; no order: {error}",
+                            "type": pos_side, "symbol": symbol, "side": side,
+                            "qty": 0.0, "price": 0.0, "commission": 0.0,
+                            "trade_pnl": 0.0, "financials_confirmed": False,
+                            "execution_pending": False, "reduce_only": reduce_only,
+                        }
+                manual_precheck = None
+                manual_terms = None
+                if manual_ok and not reduce_only:
+                    try:
+                        manual_budget = Decimal(str(action.get("cash_budget")))
+                    except (InvalidOperation, TypeError, ValueError):
+                        manual_budget = Decimal("NaN")
+                    if not manual_budget.is_finite() or manual_budget <= 0:
+                        return {
+                            "status": "SKIPPED",
+                            "message": "Insufficient confirmed CASH for manual increase",
+                            "type": pos_side, "symbol": symbol, "side": side,
+                            "qty": 0.0, "price": 0.0, "commission": 0.0,
+                            "trade_pnl": 0.0, "financials_confirmed": False,
+                            "execution_pending": False, "reduce_only": reduce_only,
+                        }
+                    try:
+                        lev = Decimal(str((portfolio_cfg.get("targets", {}).get(
+                            f"BASE_{pos_side}", {}).get("leverage", action.get("leverage", 1)))))
+                        planned = await manual_market.precheck_manual_increase(
+                            self.connector, symbol=base_symbol, leg=pos_side, side=side,
+                            requested_qty=order_qty, min_notional=min_notional,
+                            leverage=lev, budget=manual_budget)
+                        order_qty = Decimal(planned["qty"])
+                        step_size = Decimal(planned["step"])
+                        if self.round_quantity(order_qty, step_size) != order_qty:
+                            raise manual_market.ManualMarketError(
+                                "Manual increase quantity changed after approved down-rounding; zero orders")
+                        manual_precheck = planned
+                        manual_terms = {
+                            "price": Decimal(planned["vwap"]),
+                            "price_tick": Decimal(planned["price_tick"]),
+                            "taker_rate": Decimal(planned["taker_rate"]),
+                        }
+                    except Exception as error:
+                        return {
+                            "status": "SKIPPED",
+                            "message": str(error),
+                            "type": pos_side, "symbol": symbol, "side": side,
+                            "qty": 0.0, "price": 0.0, "commission": 0.0,
+                            "trade_pnl": 0.0, "financials_confirmed": False,
+                            "execution_pending": False, "reduce_only": reduce_only,
+                        }
+                if manual_ok and reduce_only:
+                    try:
+                        terms = await manual_market.manual_execution_terms(
+                            self.connector, base_symbol, min_notional)
+                        step_size = Decimal(str(terms["rules"]["step"]))
+                        manual_terms = {
+                            "price": qty_price,
+                            "price_tick": Decimal(str(terms["rules"]["tick_size"])),
+                            "taker_rate": Decimal(str(terms["taker_rate"])),
+                        }
+                    except Exception as error:
+                        return {
+                            "status": "SKIPPED",
+                            "message": f"Manual reduction terms unavailable; no order: {error}",
+                            "type": pos_side, "symbol": symbol, "side": side,
+                            "qty": 0.0, "price": 0.0, "commission": 0.0,
+                            "trade_pnl": 0.0, "financials_confirmed": False,
+                            "execution_pending": False, "reduce_only": reduce_only,
+                        }
+                if manual_ok:
+                    try:
+                        manual_market.reverify_manual_increase_admission(
+                            manual_market_admission, self.connector, base_symbol, action=action)
+                    except Exception as error:
+                        return {
+                            "status": "SKIPPED",
+                            "message": f"Manual admission recheck failed; no order: {error}",
+                            "type": pos_side, "symbol": symbol, "side": side,
+                            "qty": 0.0, "price": 0.0, "commission": 0.0,
+                            "trade_pnl": 0.0, "financials_confirmed": False,
+                            "execution_pending": False, "reduce_only": reduce_only,
+                        }
+                    if (manual_precheck is not None
+                            and time.time() - float(manual_precheck["book_fetched_at"])
+                            > manual_market.BOOK_MAX_AGE_SEC):
+                        return {
+                            "status": "SKIPPED",
+                            "message": "Manual increase fresh book expired before submit; zero orders",
+                            "type": pos_side, "symbol": symbol, "side": side,
+                            "qty": 0.0, "price": 0.0, "commission": 0.0,
+                            "trade_pnl": 0.0, "financials_confirmed": False,
+                            "execution_pending": False, "reduce_only": reduce_only,
+                        }
+                    client_order_id = action.get("client_order_id") or ("reb-" + uuid4().hex)
+                    leg = None
+                    try:
+                        leg = await self.execute_manual_market_leg(
+                            symbol=base_symbol, leg=pos_side, side=side,
+                            qty=order_qty, step_size=step_size, min_notional=min_notional,
+                            client_order_id=client_order_id, price=manual_terms["price"],
+                            price_tick=manual_terms["price_tick"],
+                            expected_taker_rate=manual_terms["taker_rate"],
+                            reduce_only=reduce_only)
+                    except Exception as error:
+                        leg = {"status": "UNKNOWN",
+                               "message": f"Manual MARKET execution failed; no repeat: {error}"}
+                    if isinstance(leg, dict) and leg.get("status") == "SKIPPED":
+                        return {
+                            "status": "SKIPPED",
+                            "message": leg.get("message") or "Manual MARKET bounds refused; zero orders",
+                            "type": pos_side, "symbol": symbol, "side": side,
+                            "qty": 0.0, "price": 0.0, "commission": 0.0,
+                            "trade_pnl": 0.0, "financials_confirmed": False,
+                            "execution_pending": False, "reduce_only": reduce_only,
+                        }
+                    if not isinstance(leg, dict) or leg.get("status") != "CONFIRMED":
+                        return {
+                            "status": "UNKNOWN",
+                            "message": ((leg or {}).get("message")
+                                        if isinstance(leg, dict) else None)
+                                       or "Manual MARKET outcome unconfirmed; no repeat",
+                            "type": pos_side, "symbol": symbol, "side": side,
+                            "qty": 0.0, "price": 0.0, "commission": 0.0,
+                            "trade_pnl": 0.0, "financials_confirmed": False,
+                            "execution_pending": True, "reduce_only": reduce_only,
+                            "client_order_id": client_order_id,
+                        }
+                    try:
+                        fill = manual_market.validate_confirmed_fill_record(
+                            leg, ticker=base_symbol, leg=pos_side,
+                            expected_client_order_id=client_order_id,
+                            expected_taker_rate=manual_terms["taker_rate"],
+                            price_tick=manual_terms["price_tick"],
+                            reduce_only=reduce_only)
+                    except Exception as error:
+                        return {
+                            "status": "UNKNOWN",
+                            "message": f"Manual MARKET receipt incompatible; no repeat: {error}",
+                            "type": pos_side, "symbol": symbol, "side": side,
+                            "qty": 0.0, "price": 0.0, "commission": 0.0,
+                            "trade_pnl": 0.0, "financials_confirmed": False,
+                            "execution_pending": True, "reduce_only": reduce_only,
+                        }
+                    payload = {
+                        "status": "SUCCESS",
+                        "type": pos_side, "symbol": symbol, "side": side,
+                        "qty": fill["executed_qty"],
+                        "price": fill["weighted_trade_price"],
+                        "quote": fill["quote"],
+                        "avg_price": fill["avg_price"],
+                        "weighted_trade_price": fill["weighted_trade_price"],
+                        "commission": fill["commission"],
+                        "trade_pnl": fill["realized_pnl"],
+                        "reduce_only": reduce_only,
+                        "execution_id": f"binance:{base_symbol}:{fill['order_id']}",
+                        "execution_pending": False,
+                        "financials_confirmed": True,
+                        "partial": bool(fill.get("partial")),
+                        "reported_status": fill.get("reported_status"),
+                        "trade_ids": fill["trade_ids"],
+                    }
+                    if manual_precheck is not None:
+                        payload["manual_precheck"] = manual_precheck
+                    return payload
 
                 # Existing separate direct reduce-only close path (live_close/funding); unchanged.
                 if self.connector.client is None:
@@ -1188,6 +1513,8 @@ class PortfolioExecutor:
                     if res.get("fills_separately_confirmed"):
                         payload["fills_separately_confirmed"] = True
                         payload["fills"] = res.get("fills")
+                    if manual_precheck is not None:
+                        payload["manual_precheck"] = manual_precheck
                     return payload
                 
                 return {
@@ -1302,7 +1629,7 @@ class PortfolioExecutor:
             "commission": json_decimal(commission),
         }
 
-    async def execute_actions(self, actions: List[Dict[str, Any]], price: float, paper_mode: bool = True, portfolio_cfg: Optional[Dict[str, Any]] = None, step_sizes: Optional[Dict[str, float]] = None, paper_state: Optional[Dict] = None, cash_budget: Optional[Decimal] = None, initial_build: bool = False, virtual_balance: Decimal = Decimal("0"), real_increase_allowed: bool = True, real_reduction_allowed: bool = True) -> List[Dict[str, Any]]:
+    async def execute_actions(self, actions: List[Dict[str, Any]], price: float, paper_mode: bool = True, portfolio_cfg: Optional[Dict[str, Any]] = None, step_sizes: Optional[Dict[str, float]] = None, paper_state: Optional[Dict] = None, cash_budget: Optional[Decimal] = None, initial_build: bool = False, virtual_balance: Decimal = Decimal("0"), real_increase_allowed: bool = True, real_reduction_allowed: bool = True, manual_market_admission: Optional[Dict] = None) -> List[Dict[str, Any]]:
         """
         Execute reductions first, then use confirmed net proceeds for additions.
         """
@@ -1351,14 +1678,21 @@ class PortfolioExecutor:
                 continue
             approved = dict(action)
             virtual = action.get("type") == "VIRTUAL_ORDER"
+            action_base = action.get("base_symbol") or action.get("symbol", "").split("_")[0]
+            manual_ok = False
+            if not paper_mode and not virtual and manual_market_admission is not None:
+                from core import manual_market
+                manual_ok = manual_market.admission_valid(
+                    manual_market_admission, self.connector, action_base)
             if not paper_mode and not virtual:
                 reducing = bool(action.get("is_reduction"))
-                if not reducing and not (real_increase_allowed and bounded_ioc):
+                allowed_capability = bounded_ioc or manual_ok
+                if not reducing and not (real_increase_allowed and allowed_capability):
                     results_map[id(action)] = {
                         "status": "SKIPPED",
                         "message": "REAL exposure increase blocked by capability prohibition"}
                     continue
-                if reducing and not (real_reduction_allowed and bounded_ioc):
+                if reducing and not (real_reduction_allowed and allowed_capability):
                     results_map[id(action)] = {
                         "status": "SKIPPED",
                         "message": "REAL reduction requires bounded adapter contract or exact-owner close path"}
@@ -1368,7 +1702,7 @@ class PortfolioExecutor:
                     continue
                 approved["cash_budget"] = budget
             leg = action.get("position_side", "LONG")
-            symbol = action.get("base_symbol") or action.get("symbol", "").split("_")[0]
+            symbol = action_base
             lev = Decimal(str((portfolio_cfg or {}).get("targets", {}).get(f"BASE_{leg}", {}).get("leverage", action.get("leverage", 1))))
             if virtual:
                 lev = Decimal('1')
@@ -1403,7 +1737,10 @@ class PortfolioExecutor:
                             }
                             continue
             try:
-                result = await self._execute_single_action(approved, price, paper_mode, portfolio_cfg or {}, step_sizes or {}, batch_state, None)
+                result = await self._execute_single_action(
+                    approved, price, paper_mode, portfolio_cfg or {}, step_sizes or {},
+                    batch_state, None,
+                    manual_market_admission=(manual_market_admission if manual_ok else None))
             except Exception as exc:
                 result = {"status": "ERROR", "message": str(exc)}
             results_map[id(action)] = result

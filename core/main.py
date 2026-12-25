@@ -10,6 +10,7 @@ from collections import deque
 from typing import Dict, List, Any
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 from dotenv import load_dotenv
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -30,7 +31,7 @@ from core.funding import json_decimal
 from core.notifier import TelegramNotifier
 from core.paper_close import book_unsettled_cash_loss, settled_wallet_balance
 from core.storage import safe_load_json as load_json, safe_save_json as save_json, safe_load_json_sync
-from core import share_trail, profit_budget, siphoning, funding_store
+from core import share_trail, profit_budget, siphoning, funding_store, manual_market
 
 # ProcessPoolExecutor removed to reduce latency
 
@@ -2115,6 +2116,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                 real_bounded = real_owner_ok = True
                 real_allow_increase = real_allow_reduction = True
                 real_guard_reason = ""
+                manual_admission = None
                 if not paper_mode:
                     try:
                         require_bounded_real_execution(connector, base_ticker, current_config)
@@ -2123,17 +2125,31 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                         real_guard_reason = str(error)
                     real_owner_ok, owner_reason = _real_owner_and_snapshot_confirmed(
                         allocation_root, connector, base_ticker, state, paper_state)
+                    manual_reason = ""
+                    if real_owner_ok and real_positions_verified:
+                        try:
+                            manual_admission = manual_market.verify_rebalance_admission(
+                                allocation_root, config_path, base_ticker, connector,
+                                state, paper_state)
+                            manual_admission["cycle_token"] = "mrc-" + uuid4().hex
+                        except Exception as error:
+                            manual_admission = None
+                            manual_reason = str(error)
+                    practical_ok = bool(manual_admission is not None
+                                        and real_owner_ok and real_positions_verified)
                     real_allow_increase = bool(
-                        real_bounded and real_owner_ok and real_positions_verified)
+                        (real_bounded or practical_ok) and real_owner_ok and real_positions_verified)
                     real_allow_reduction = bool(
-                        real_bounded and real_owner_ok and real_positions_verified)
+                        (real_bounded or practical_ok) and real_owner_ok and real_positions_verified)
                     if not real_owner_ok and not real_guard_reason:
                         real_guard_reason = owner_reason
+                    elif not real_allow_increase and manual_reason and not real_guard_reason:
+                        real_guard_reason = manual_reason
                     if not real_allow_increase:
                         logger.warning(
                             "REAL execution guard: exposure increases blocked "
-                            "(bounded=%s owner_confirmed=%s positions_reconciled=%s%s)",
-                            real_bounded, real_owner_ok, real_positions_verified,
+                            "(bounded=%s manual_owner=%s owner_confirmed=%s positions_reconciled=%s%s)",
+                            real_bounded, practical_ok, real_owner_ok, real_positions_verified,
                             f": {real_guard_reason}" if real_guard_reason else "")
                 valid_actions = []
                 fused_actions = []
@@ -2247,7 +2263,6 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                         budget_args = {"cash_budget": calc.raw_cash, "initial_build": initial_build,
                                        "virtual_balance": virt_debt}
                         if not paper_mode:
-                            from uuid import uuid4
                             for action in fused_actions:
                                 if action.get("type") != "VIRTUAL_ORDER":
                                     action["client_order_id"] = "reb-" + uuid4().hex
@@ -2255,6 +2270,9 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                             state["rebalance_inflight"] = {
                                 "ticker": base_ticker, "created_at": time.time(),
                                 "actions": json.loads(json.dumps(fused_actions, default=str))}
+                            if manual_admission is not None:
+                                state["rebalance_inflight"]["manual_admission_token"] = \
+                                    manual_admission["cycle_token"]
                             await save_json(state_file_path, state)
                         exec_results = await executor.execute_actions(
                             fused_actions, price, paper_mode, dict(portfolio_cfg, min_notional_usdt=active_min_notional),
@@ -2262,6 +2280,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                             **({} if paper_mode else {
                                 "real_increase_allowed": real_allow_increase,
                                 "real_reduction_allowed": real_allow_reduction,
+                                "manual_market_admission": manual_admission,
                             })
                         )
                         if not paper_mode:
@@ -2452,7 +2471,10 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                 if not reduce_only and (old_qty + qty) > 0:
                                     dec_price = Decimal(str(res.get("price", price)))
                                     new_entry = (old_qty * old_entry + qty * dec_price) / (old_qty + qty)
-                                    paper_state[entry_key] = float(new_entry)
+                                    if not paper_mode and manual_admission is not None:
+                                        paper_state[entry_key] = json_decimal(new_entry)
+                                    else:
+                                        paper_state[entry_key] = float(new_entry)
 
                                     # [LIQUIDATION GUARD] Calculate simulated liquidation price
                                     # For LONG: liq_price < entry (price must drop to liq)
@@ -2474,7 +2496,10 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                     paper_state["short_liquidation_price"] = 0.0
 
                                 # Запись обратно во float-структуру JSON
-                                paper_state["positions"][pos_key] = float(new_qty)
+                                if not paper_mode and manual_admission is not None:
+                                    paper_state["positions"][pos_key] = json_decimal(new_qty)
+                                else:
+                                    paper_state["positions"][pos_key] = float(new_qty)
 
                                 # Two-sided share trailing: a confirmed fill (full or partial, qty > 0)
                                 # consumes the signal of this leg and direction only. Unknown/failed
@@ -2492,7 +2517,12 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                     paper_state["balance"] = float(current_balance + trade_pnl - commission)
                                 else:
                                     raw_balance = settled_wallet_balance(paper_state) + trade_pnl - commission
-                                    book_unsettled_cash_loss(paper_state, state, base_ticker, targets, raw_balance)
+                                    if manual_admission is not None:
+                                        # Practical manual path keeps raw CASH, including negative, unclamped.
+                                        paper_state["balance"] = json_decimal(raw_balance)
+                                        paper_state.pop("unsettled_cash_loss", None)
+                                    else:
+                                        book_unsettled_cash_loss(paper_state, state, base_ticker, targets, raw_balance)
                                 paper_state_dirty = True
                                 if trail_state is not None or paper_mode:
                                     share_trail.fill_receipt(paper_state, res, record=True)
@@ -2635,6 +2665,20 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                     "at": time.time(),
                                 }
                                 state_dirty = True
+                                if not paper_mode and manual_admission is not None:
+                                    state = await manual_market.record_rebalance_overrun(
+                                        allocation_root, config_path, current_config or config,
+                                        base_ticker, connector, state, paper_state, residual,
+                                        reason=(
+                                            f"Actual CASH deficit after practical manual rebalance: "
+                                            f"raw_cash={residual}; blocked; no auto compensation"),
+                                        notifier=notifier)
+                                    state_dirty = True
+                                    logger.critical(
+                                        f"Manual practical rebalance CASH deficit: CASH={float(residual):.8f}. "
+                                        "Raw state persisted; operator reconciliation required."
+                                    )
+                                    continue
                                 if not recovering_paper_cash:
                                     await save_json(state_file_path, state)
                                     await save_json(paper_state_file_path, paper_state)
@@ -2667,6 +2711,27 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                                 state["virt_debt"] = json_decimal(post_virt + residual)
                                 state_dirty = True
                                 logger.info(f"Initial residual {float(residual):.8f} USDT moved to VIRTUAL")
+
+                            if not paper_mode and manual_admission is not None and residual >= 0:
+                                margin_now = Decimal(0)
+                                for side in ("LONG", "SHORT"):
+                                    side_qty = Decimal(str(paper_state["positions"].get(
+                                        f"{base_ticker}_{side}", 0)))
+                                    side_entry = Decimal(str(paper_state.get(
+                                        f"{side.lower()}_entry_price", 0)))
+                                    margin_now += side_qty * side_entry / Decimal(str(
+                                        targets[f"BASE_{side}"]["leverage"]))
+                                record = state.get("manual_market")
+                                if isinstance(record, dict):
+                                    record.update({
+                                        "raw_cash": str(residual),
+                                        "margin": str(margin_now),
+                                        "known_positions": dict(paper_state["positions"]),
+                                        "balance": paper_state.get("balance"),
+                                        "last_rebalance_at": time.time(),
+                                    })
+                                    state["manual_market"] = record
+                                state_dirty = True
 
                         if not paper_mode:
                             # Keep inflight/blocked until the initial-build decision is durable.

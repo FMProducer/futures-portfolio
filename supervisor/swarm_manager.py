@@ -778,14 +778,20 @@ def worker_source_args(is_paper, config, runtime_root, ticker):
     return f'"{entry.as_posix()}"', f' --paper-runtime-root "{runtime_root.as_posix()}"'
 
 
-async def start_bot(ticker: str, is_paper: bool = True, config: dict = None):
+async def start_bot(ticker: str, is_paper: bool = True, config: dict = None,
+                    manual_admission: dict = None):
     if not is_paper:
         guard_config = config or {}
         guard_connector = BinanceConnector(
             api_key=os.environ.get("BINANCE_API_KEY", guard_config.get("api_key", "")),
             secret_key=os.environ.get("BINANCE_SECRET_KEY", guard_config.get("secret_key", "")),
             testnet=guard_config.get("testnet", True))
-        require_bounded_real_execution(guard_connector, ticker, guard_config)
+        if manual_admission is not None:
+            from core import manual_market
+            manual_market.verify_worker_admission(
+                BASE_PATH, CONFIG_PATH, ticker, guard_connector, manual_admission)
+        else:
+            require_bounded_real_execution(guard_connector, ticker, guard_config)
     entrypoint, runtime_arg = worker_source_args(is_paper, config, BASE_PATH, ticker)
     if runtime_arg and f"p_{ticker}" in await get_running_bots_info():
         return
@@ -1725,7 +1731,7 @@ async def manage_swarm():
 
     # Selective Rotation: мержим старых + новых
     from core.paper_budget import selection_ready
-    if paper_only and not selection_ready(BASE_PATH, config):
+    if not selection_ready(BASE_PATH, config):
         logger.info('PAPER selection deferred after confirmed close')
         return
     limit_bots = config.get('paper_mode_bots', config.get('max_bots', 20))
@@ -1954,7 +1960,7 @@ async def manage_swarm():
     # -------------------------------------------------------------------------
     # [REAPER GUARD] Phase: Reconciling PM2 state with target configuration.
     logger.info("⚔️ [REAPER GUARD] Phase: Reconciling PM2 state with target configuration.")
-    if paper_only and not selection_ready(BASE_PATH, config):
+    if not selection_ready(BASE_PATH, config):
         logger.info('PAPER execution deferred: close occurred during selection')
         return
     await reconcile_swarm_state(final_incubator, "paper")
@@ -2006,7 +2012,7 @@ async def manage_swarm():
     for ticker in final_incubator:
         p_key = f"p_{ticker}"
         if p_key not in active_running_keys:
-            if paper_only and not selection_ready(BASE_PATH, config):
+            if not selection_ready(BASE_PATH, config):
                 logger.info('PAPER launch deferred after confirmed close')
                 break
             logger.info(f"🚀 [A] Launching Continuous Incubator (PAPER): {ticker}")
