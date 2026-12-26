@@ -162,3 +162,4 @@ research_config.json
 docs/Multi-Agents_Framework.pdf
 optimization_runs_20261209/final_10ticker_baseline_summary.json
 data/coinm/*.feather
+core/real_budget.sqlite
