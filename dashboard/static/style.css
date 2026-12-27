@@ -247,6 +247,7 @@ body {
 .badge-stale { background: rgba(210, 153, 34, 0.2); color: var(--warning); }
 .badge-pnl-guard { background: rgba(210, 153, 34, 0.2); color: var(--warning); }
 .badge-offline { background: rgba(248, 81, 73, 0.2); color: var(--danger); }
+.badge-reconciliation { background: rgba(210, 153, 34, 0.28); color: var(--warning); font-weight: 600; }
 
 /* ─── PnL colors ────────────────────────────────────────────── */
 

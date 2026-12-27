@@ -383,44 +383,98 @@ def validate_market_order_payload(payload, *, symbol, side, leg, requested_qty,
                     _validate_time_window(payload.get(field), field, submitted_at_ms, now_ms)
                 except ManualMarketError as error:
                     return None, str(error)
+    try:
+        requested = _dec(requested_qty, "requested quantity")
+    except ManualMarketError as error:
+        return None, str(error)
+    if requested <= 0:
+        return None, "requested quantity invalid"
+    raw_orig = payload.get("origQty")
+    if "origQty" not in payload or raw_orig is None or str(raw_orig).strip() == "":
+        return None, "origQty missing"
+    try:
+        orig_qty = _dec(raw_orig, "origQty")
+    except ManualMarketError as error:
+        return None, str(error)
+    if orig_qty <= 0 or orig_qty != requested:
+        return None, "origQty invalid or mismatched with requested quantity"
     raw_executed = payload.get("executedQty")
-    if raw_executed is None or str(raw_executed).strip() == "":
+    if ("executedQty" not in payload or raw_executed is None
+            or str(raw_executed).strip() == ""):
         return None, "executedQty missing"
     try:
-        executed = Decimal(str(raw_executed))
-        raw_avg = payload.get("avgPrice")
-        avg = Decimal(str(raw_avg if raw_avg not in (None, "") else "0"))
-    except (InvalidOperation, TypeError, ValueError):
-        return None, "executedQty or avgPrice invalid"
-    if not executed.is_finite() or executed < 0 or executed > requested_qty:
+        executed = _dec(raw_executed, "executedQty")
+    except ManualMarketError as error:
+        return None, str(error)
+    if not executed.is_finite() or executed < 0 or executed > orig_qty:
         return None, "executedQty out of range"
-    if not avg.is_finite() or avg < 0:
-        return None, "avgPrice invalid"
-    if executed > 0 and avg <= 0:
-        return None, "avgPrice missing for executed quantity"
+    raw_cum_qty = payload.get("cumQty")
+    if ("cumQty" not in payload or raw_cum_qty is None
+            or str(raw_cum_qty).strip() == ""):
+        return None, "cumQty missing"
+    try:
+        cum_qty = _dec(raw_cum_qty, "cumQty")
+    except ManualMarketError as error:
+        return None, str(error)
+    if not cum_qty.is_finite() or cum_qty < 0:
+        return None, "cumQty invalid"
+    if cum_qty != executed:
+        return None, "cumQty incompatible with executedQty"
+    if status == "NEW" and executed != 0:
+        return None, "NEW status requires zero executedQty"
+    if status == "PARTIALLY_FILLED" and not (0 < executed < orig_qty):
+        return None, "PARTIALLY_FILLED status quantity invalid"
+    if status == "FILLED" and (executed <= 0 or executed != orig_qty):
+        return None, "FILLED status requires full executedQty"
+
+    avg_price = None
+    avg_present = "avgPrice" in payload
+    if avg_present:
+        raw_avg = payload.get("avgPrice")
+        if raw_avg is None or (isinstance(raw_avg, str) and not raw_avg.strip()):
+            return None, "avgPrice present but invalid"
+        try:
+            avg_price = _dec(raw_avg, "avgPrice")
+        except ManualMarketError as error:
+            return None, "avgPrice present but invalid"
+        if not avg_price.is_finite() or avg_price < 0:
+            return None, "avgPrice present but invalid"
+        if executed > 0 and avg_price <= 0:
+            return None, "avgPrice present but invalid for executed quantity"
+
+    cum_quote = None
+    cum_quote_present = "cumQuote" in payload
+    if cum_quote_present:
+        raw_quote = payload.get("cumQuote")
+        if raw_quote is None or (isinstance(raw_quote, str) and not raw_quote.strip()):
+            return None, "cumQuote present but invalid"
+        try:
+            cum_quote = _dec(raw_quote, "cumQuote")
+        except ManualMarketError as error:
+            return None, "cumQuote present but invalid"
+        if not cum_quote.is_finite() or cum_quote < 0:
+            return None, "cumQuote present but invalid"
+        if executed > 0 and cum_quote <= 0:
+            return None, "cumQuote present but invalid for executed quantity"
+
     if previous is not None:
         if str(previous.get("order_id")) != str(order_id):
             return None, "orderId mismatch"
         if executed < previous.get("executed"):
             return None, "executedQty decreased"
-    if status == "FILLED" and executed <= 0:
-        return None, "FILLED status with zero executedQty"
-    cum_quote = None
-    for field in ("cumQuote",):
-        if field in payload and payload.get(field) not in (None, ""):
-            try:
-                cum_quote = _dec(payload.get(field), field)
-            except ManualMarketError as error:
-                return None, str(error)
-            if cum_quote < 0:
-                return None, f"{field} invalid"
+    order_time = payload.get("time")
+    if order_time in (None, ""):
+        order_time = payload.get("updateTime")
     return {"order_id": order_id, "status": status, "executed": executed,
-            "avg_price": avg, "client_order_id": raw_client,
-            "cum_quote": cum_quote, "order_time_ms": payload.get("time")}, None
+            "orig_qty": orig_qty, "cum_qty": cum_qty,
+            "avg_price": avg_price, "avg_price_present": avg_present,
+            "client_order_id": raw_client, "cum_quote": cum_quote,
+            "cum_quote_present": cum_quote_present,
+            "order_time_ms": order_time}, None
 
 
 def validate_market_trades(trades, *, symbol, side, leg, order_id, executed_qty,
-                           order_avg_price, expected_taker_rate,
+                           order_avg_price=None, expected_taker_rate,
                            submitted_at_ms, now_ms, price_tick,
                            order_cum_quote=None):
     if not isinstance(trades, list) or not trades:
@@ -430,7 +484,23 @@ def validate_market_trades(trades, *, symbol, side, leg, order_id, executed_qty,
     price_tick = _dec(price_tick, "price_tick")
     if price_tick <= 0:
         raise ManualMarketError("Invalid price tick")
+    executed_qty = _dec(executed_qty, "executed quantity")
+    if executed_qty <= 0:
+        raise ManualMarketError("Invalid executed quantity")
+    if order_avg_price not in (None, ""):
+        order_avg_price = _dec(order_avg_price, "order avgPrice")
+        if order_avg_price <= 0:
+            raise ManualMarketError("order avgPrice invalid")
+    else:
+        order_avg_price = None
+    if order_cum_quote not in (None, ""):
+        order_cum_quote = _dec(order_cum_quote, "order cumQuote")
+        if order_cum_quote < 0:
+            raise ManualMarketError("order cumQuote invalid")
+    else:
+        order_cum_quote = None
     trade_ids, sanitized = [], []
+    seen_trade_ids = set()
     total_qty = Decimal(0)
     total_fee = Decimal(0)
     total_quote = Decimal(0)
@@ -439,7 +509,9 @@ def validate_market_trades(trades, *, symbol, side, leg, order_id, executed_qty,
         if not isinstance(trade, dict):
             raise ManualMarketError("trade is not an object")
         trade_id = trade.get("id")
-        if trade_id is None or str(trade_id).strip() == "" or trade_id in trade_ids:
+        trade_id_key = str(trade_id) if trade_id is not None else ""
+        if (trade_id is None or not trade_id_key.strip()
+                or trade_id_key in seen_trade_ids):
             raise ManualMarketError("trade id missing or duplicated")
         if str(trade.get("orderId")) != str(order_id):
             raise ManualMarketError("trade orderId mismatch")
@@ -448,14 +520,23 @@ def validate_market_trades(trades, *, symbol, side, leg, order_id, executed_qty,
             raise ManualMarketError("trade identity or hedge side mismatch")
         trade_time = _validate_time_window(trade.get("time"), "trade time",
                                            submitted_at_ms, now_ms)
+        raw_realized = trade.get("realizedPnl")
+        if ("realizedPnl" not in trade or raw_realized is None
+                or (isinstance(raw_realized, str) and not raw_realized.strip())):
+            raise ManualMarketError("trade realizedPnl missing")
         try:
             price = Decimal(str(trade.get("price")))
             trade_qty = Decimal(str(trade.get("qty")))
             fee = Decimal(str(trade.get("commission")))
-            realized = Decimal(str(trade.get("realizedPnl", "0")))
         except (InvalidOperation, TypeError, ValueError) as error:
             raise ManualMarketError("trade facts invalid") from error
-        if (not all(value.is_finite() for value in (price, trade_qty, fee, realized))
+        try:
+            realized = Decimal(str(raw_realized))
+        except (InvalidOperation, TypeError, ValueError) as error:
+            raise ManualMarketError("trade realizedPnl invalid") from error
+        if not realized.is_finite():
+            raise ManualMarketError("trade realizedPnl invalid")
+        if (not all(value.is_finite() for value in (price, trade_qty, fee))
                 or price <= 0 or trade_qty <= 0 or fee < 0):
             raise ManualMarketError("trade facts invalid")
         if trade.get("commissionAsset") != "USDT":
@@ -478,6 +559,7 @@ def validate_market_trades(trades, *, symbol, side, leg, order_id, executed_qty,
                           quote_value * Decimal("0.0000001"))
             if fee < expected_fee - fee_tol or fee > expected_fee + fee_tol:
                 raise ManualMarketError("trade commission incompatible with actual taker rate/quote")
+        seen_trade_ids.add(trade_id_key)
         trade_ids.append(trade_id)
         total_qty += trade_qty
         total_fee += fee
@@ -495,8 +577,9 @@ def validate_market_trades(trades, *, symbol, side, leg, order_id, executed_qty,
         raise ManualMarketError("trade quantity sum does not match executed quantity")
     weighted = total_quote / total_qty
     price_tol = max(price_tick, weighted * Decimal("0.0000001"), Decimal("0.00000001"))
-    if abs(weighted - order_avg_price) > price_tol:
-        raise ManualMarketError("order avgPrice incompatible with weighted trade price")
+    if order_avg_price is not None:
+        if abs(weighted - order_avg_price) > price_tol:
+            raise ManualMarketError("order avgPrice incompatible with weighted trade price")
     if order_cum_quote is not None:
         quote_tol = max(price_tol * total_qty, total_quote * Decimal("0.0000001"),
                         Decimal("0.00000001"))
@@ -529,10 +612,33 @@ def validate_confirmed_fill_record(fill, *, ticker, leg,
     if fill.get("side") != side:
         raise ManualMarketError("Confirmed fill side mismatch")
     qty = _dec(fill.get("executed_qty"), "executed quantity")
-    price = _dec(fill.get("avg_price"), "fill price")
+    raw_avg = fill.get("avg_price")
+    raw_weighted = fill.get("weighted_trade_price")
+    reported_avg = None
+    if "avg_price" in fill:
+        if raw_avg is None or (isinstance(raw_avg, str) and not raw_avg.strip()):
+            raise ManualMarketError("Confirmed fill avg_price present but invalid")
+        try:
+            reported_avg = _dec(raw_avg, "fill price")
+        except ManualMarketError as error:
+            raise ManualMarketError("Confirmed fill avg_price present but invalid") from error
+        if not reported_avg.is_finite() or reported_avg <= 0:
+            raise ManualMarketError("Invalid confirmed fill facts")
+    weighted_claim = None
+    if "weighted_trade_price" in fill:
+        if raw_weighted is None or (isinstance(raw_weighted, str)
+                                    and not raw_weighted.strip()):
+            raise ManualMarketError("Confirmed fill weighted price present but invalid")
+        try:
+            weighted_claim = _dec(raw_weighted, "weighted trade price")
+        except ManualMarketError as error:
+            raise ManualMarketError("Confirmed fill weighted price present but invalid") from error
+        if not weighted_claim.is_finite() or weighted_claim <= 0:
+            raise ManualMarketError("Invalid confirmed fill facts")
+    if reported_avg is None and weighted_claim is None:
+        raise ManualMarketError("Confirmed fill price missing")
     fee = _dec(fill.get("commission"), "commission")
-    realized = _dec(fill.get("realized_pnl", "0"), "realized pnl")
-    if qty <= 0 or price <= 0 or fee < 0:
+    if qty <= 0 or fee < 0:
         raise ManualMarketError("Invalid confirmed fill facts")
     submitted_at_ms = fill.get("submitted_at_ms")
     now_ms = fill.get("validated_at_ms")
@@ -550,7 +656,7 @@ def validate_confirmed_fill_record(fill, *, ticker, leg,
         cum_quote = _dec(cum_quote, "order cumQuote")
     validated = validate_market_trades(
         fill.get("trades"), symbol=ticker, side=side, leg=leg, order_id=order_id,
-        executed_qty=qty, order_avg_price=price,
+        executed_qty=qty, order_avg_price=reported_avg,
         expected_taker_rate=(_dec(taker, "taker rate") if taker not in (None, "") else None),
         submitted_at_ms=submitted_at_ms, now_ms=now_ms, price_tick=tick,
         order_cum_quote=cum_quote)
@@ -561,15 +667,15 @@ def validate_confirmed_fill_record(fill, *, ticker, leg,
     if fill.get("quote") not in (None, ""):
         if _dec(fill.get("quote"), "fill quote") != validated["total_quote"]:
             raise ManualMarketError("Confirmed fill quote does not match trade quote")
-    if fill.get("weighted_trade_price") not in (None, ""):
-        if _dec(fill.get("weighted_trade_price"), "weighted trade price") != validated["weighted_price"]:
-            raise ManualMarketError("Confirmed fill weighted price does not match trades")
+    if weighted_claim is not None and weighted_claim != validated["weighted_price"]:
+        raise ManualMarketError("Confirmed fill weighted price does not match trades")
     trade_ids = fill.get("trade_ids")
     if trade_ids is not None and list(trade_ids) != validated["trade_ids"]:
         raise ManualMarketError("Confirmed fill trade IDs mismatch")
     normalized = deepcopy(fill)
     normalized.update({
-        "executed_qty": str(qty), "avg_price": str(price),
+        "executed_qty": str(qty),
+        "avg_price": str(validated["weighted_price"]),
         "weighted_trade_price": str(validated["weighted_price"]),
         "quote": str(validated["total_quote"]),
         "accounting_price": str(validated["weighted_price"]),
@@ -1101,7 +1207,7 @@ def apply_confirmed_fill(state, wallet, params, ticker, leg, fill, *,
     price = _dec(fill.get("weighted_trade_price"), "weighted fill price")
     quote = _dec(fill.get("quote", qty * price), "fill cumulative quote")
     fee = _dec(fill.get("commission"), "commission")
-    pnl = _dec(fill.get("realized_pnl", "0"), "realized pnl")
+    pnl = _dec(fill.get("realized_pnl"), "realized pnl")
     if qty <= 0 or price <= 0 or quote <= 0 or fee < 0:
         raise ManualMarketError("Invalid confirmed fill facts")
     if leg not in ("LONG", "SHORT"):

@@ -174,20 +174,38 @@ def validate_market_poll_status(status, *, order_id, symbol, side, position_side
         return None, "executedQty missing"
     try:
         executed = Decimal(str(status["executedQty"]))
-        raw_avg = status.get("avgPrice")
-        avg = Decimal(str(raw_avg if raw_avg not in (None, "") else "0"))
     except (InvalidOperation, TypeError, ValueError):
-        return None, "executedQty or avgPrice invalid"
+        return None, "executedQty invalid"
     if not executed.is_finite() or executed < 0 or executed > qty:
         return None, "executedQty out of range"
-    if executed > 0 and (not avg.is_finite() or avg <= 0):
-        return None, "avgPrice missing or invalid for executed quantity"
-    if not avg.is_finite() or avg < 0:
-        return None, "avgPrice invalid"
+    avg = None
+    if "avgPrice" in status:
+        raw_avg = status.get("avgPrice")
+        if raw_avg is None or (isinstance(raw_avg, str) and not raw_avg.strip()):
+            return None, "avgPrice present but invalid"
+        try:
+            avg = Decimal(str(raw_avg))
+        except (InvalidOperation, TypeError, ValueError):
+            return None, "avgPrice present but invalid"
+        if not avg.is_finite() or avg < 0:
+            return None, "avgPrice present but invalid"
+        if executed > 0 and avg <= 0:
+            return None, "avgPrice present but invalid for executed quantity"
+    cum_quote = None
+    if "cumQuote" in status:
+        raw_quote = status.get("cumQuote")
+        if raw_quote is None or (isinstance(raw_quote, str) and not raw_quote.strip()):
+            return None, "cumQuote present but invalid"
+        try:
+            cum_quote = Decimal(str(raw_quote))
+        except (InvalidOperation, TypeError, ValueError):
+            return None, "cumQuote present but invalid"
+        if not cum_quote.is_finite() or cum_quote < 0:
+            return None, "cumQuote present but invalid"
     if status.get("status") == "FILLED" and executed != qty:
         return None, "FILLED status requires full executedQty"
     return {"status": status.get("status"), "executed_qty": executed,
-            "avg_price": avg}, None
+            "avg_price": avg, "cum_quote": cum_quote}, None
 
 
 def validate_market_create_response(result, *, symbol, side, position_side, qty):
@@ -211,19 +229,38 @@ def validate_market_create_response(result, *, symbol, side, position_side, qty)
         return None, "executedQty missing"
     try:
         executed = Decimal(str(result["executedQty"]))
-        raw_avg = result.get("avgPrice")
-        avg = Decimal(str(raw_avg if raw_avg not in (None, "") else "0"))
     except (InvalidOperation, TypeError, ValueError):
-        return None, "executedQty or avgPrice invalid"
+        return None, "executedQty invalid"
     if not executed.is_finite() or executed < 0 or executed > qty:
         return None, "executedQty out of range"
-    if executed > 0 and (not avg.is_finite() or avg <= 0):
-        return None, "avgPrice missing or invalid for executed quantity"
-    if not avg.is_finite() or avg < 0:
-        return None, "avgPrice invalid"
+    avg = None
+    if "avgPrice" in result:
+        raw_avg = result.get("avgPrice")
+        if raw_avg is None or (isinstance(raw_avg, str) and not raw_avg.strip()):
+            return None, "avgPrice present but invalid"
+        try:
+            avg = Decimal(str(raw_avg))
+        except (InvalidOperation, TypeError, ValueError):
+            return None, "avgPrice present but invalid"
+        if not avg.is_finite() or avg < 0:
+            return None, "avgPrice present but invalid"
+        if executed > 0 and avg <= 0:
+            return None, "avgPrice present but invalid for executed quantity"
+    cum_quote = None
+    if "cumQuote" in result:
+        raw_quote = result.get("cumQuote")
+        if raw_quote is None or (isinstance(raw_quote, str) and not raw_quote.strip()):
+            return None, "cumQuote present but invalid"
+        try:
+            cum_quote = Decimal(str(raw_quote))
+        except (InvalidOperation, TypeError, ValueError):
+            return None, "cumQuote present but invalid"
+        if not cum_quote.is_finite() or cum_quote < 0:
+            return None, "cumQuote present but invalid"
     if status_name == "FILLED" and executed != qty:
         return None, "FILLED status requires full executedQty"
-    return {"status": status_name, "executed_qty": executed, "avg_price": avg}, None
+    return {"status": status_name, "executed_qty": executed, "avg_price": avg,
+            "cum_quote": cum_quote}, None
 
 
 def validate_paper_positions(paper_state):
@@ -325,7 +362,8 @@ class PortfolioExecutor:
             }
             if client_order_id is not None:
                 params["newClientOrderId"] = client_order_id
-            
+
+            submitted_at_ms = int(time.time() * 1000)
             result = await asyncio.to_thread(
                 self.connector.futures_client.futures_create_order,
                 **params
@@ -345,6 +383,7 @@ class PortfolioExecutor:
             order_id = result["orderId"]
             executed_qty = create_ok["executed_qty"]
             avg_price = create_ok["avg_price"]
+            reported_cum_quote = create_ok.get("cum_quote")
 
             if executed_qty > 0 and create_ok["status"] != "FILLED":
                 try:
@@ -370,6 +409,8 @@ class PortfolioExecutor:
                 result.update(current_status)
                 executed_qty = verified["executed_qty"]
                 avg_price = verified["avg_price"]
+                if verified.get("cum_quote") is not None:
+                    reported_cum_quote = verified.get("cum_quote")
 
             # [POLLING] Если Бинанс вернул 0 (бывает при задержках в ядре)
             if (executed_qty == 0 and create_ok["status"] in {"NEW", "PARTIALLY_FILLED"}
@@ -393,6 +434,8 @@ class PortfolioExecutor:
                     result.update(status)
                     executed_qty = verified["executed_qty"]
                     avg_price = verified["avg_price"]
+                    if verified.get("cum_quote") is not None:
+                        reported_cum_quote = verified.get("cum_quote")
                     if executed_qty > 0: break
 
             if avg_price == 0 and executed_qty > 0:
@@ -409,20 +452,37 @@ class PortfolioExecutor:
                 }
 
             # --- REAL TRADE DATA SYNC ---
-            # Fetch actual trades to get real realized PnL and commission
+            # Both present and absent optional avgPrice/cumQuote paths need the same strict proof.
             real_pnl = Decimal('0.0')
             real_commission = Decimal('0.0')
             trades = []
             try:
-                # Даем бирже время на расчет трейдов
                 await asyncio.sleep(0.5)
                 trades = await self.connector.get_order_trades(symbol, order_id)
-                for t in trades:
-                    real_pnl += Decimal(str(t.get("realizedPnl", "0.0")))
-                    real_commission += Decimal(str(t.get("commission", "0.0")))
+                from core import manual_market
+                validated = manual_market.validate_market_trades(
+                    trades, symbol=symbol, side=side, leg=position_side,
+                    order_id=order_id, executed_qty=executed_qty,
+                    order_avg_price=avg_price, expected_taker_rate=None,
+                    submitted_at_ms=submitted_at_ms,
+                    now_ms=int(time.time() * 1000),
+                    price_tick=Decimal("0.00000001"),
+                    order_cum_quote=reported_cum_quote)
+                avg_price = validated["weighted_price"]
+                real_pnl = validated["total_realized"]
+                real_commission = validated["total_fee"]
+                trades = validated["trades"]
                 logger.info(f"Realized data for {symbol} Order {order_id}: PnL={float(real_pnl):+.4f}, Commission={float(real_commission):.4f}")
             except Exception as e:
-                logger.warning(f"Could not fetch trade details for {symbol} {order_id}: {e}")
+                logger.error(f"Market order trade facts unverified for {symbol} order {order_id}: {e}")
+                return {
+                    "status": "ERROR",
+                    "message": (
+                        "Market order trade facts unverified; reconciliation required: "
+                        f"{e}"),
+                    "result": result, "execution_pending": True,
+                    "financials_confirmed": False, "trade_pnl": 0.0, "commission": 0.0,
+                }
 
             return {
                 "status": "SUCCESS",
@@ -555,7 +615,7 @@ class PortfolioExecutor:
         try:
             validated = manual_market.validate_market_trades(
                 trades, symbol=symbol, side=side, leg=leg, order_id=order_id,
-                executed_qty=executed, order_avg_price=facts["avg_price"],
+                executed_qty=executed, order_avg_price=facts.get("avg_price"),
                 expected_taker_rate=taker, submitted_at_ms=submitted_at_ms,
                 now_ms=now_ms, price_tick=tick,
                 order_cum_quote=facts.get("cum_quote"))
@@ -563,7 +623,7 @@ class PortfolioExecutor:
             return unknown(
                 f"MARKET trade facts unverified; no repeat: {error}",
                 order_id=order_id, reported_executed=str(executed),
-                reported_avg_price=str(facts["avg_price"]),
+                reported_avg_price=str(facts.get("avg_price")),
                 submitted_at_ms=submitted_at_ms)
         return {
             "status": "CONFIRMED", "order_id": order_id,
@@ -571,7 +631,7 @@ class PortfolioExecutor:
             "symbol": symbol, "leg": leg, "side": side,
             "requested_qty": str(quantity),
             "executed_qty": str(validated["total_qty"]),
-            "avg_price": str(facts["avg_price"]),
+            "avg_price": str(validated["weighted_price"]),
             "weighted_trade_price": str(validated["weighted_price"]),
             "quote": str(validated["total_quote"]),
             "commission": str(validated["total_fee"]),

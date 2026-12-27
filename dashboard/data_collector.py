@@ -10,6 +10,7 @@ Data Collector — сбор метрик из файлов состояния и
   - config.json (только чтение)
 """
 
+import hashlib
 import json
 import math
 import sqlite3
@@ -47,6 +48,7 @@ DATA_PATH = Path(config["paths"]["data"])
 PM2_LOGS_PATH = Path(config["paths"]["pm2_logs"])
 
 HEARTBEAT_MAX_AGE_SEC = 120
+_PM2_UNSET = object()
 
 
 # ─── Helpers ──────────────────────────────────────────────────
@@ -147,6 +149,154 @@ def _real_terminal_state(state: dict, ticker: str, proof: dict) -> bool:
             and isinstance(live_close, dict) and live_close.get("status") == "complete")
 
 
+def _real_worker_count(ticker: str, pm2_procs: Optional[list]) -> Optional[int]:
+    """None means PM2 status unavailable, never zero workers."""
+    if pm2_procs is None:
+        return None
+    name = f"real-{ticker.removesuffix('USDT').lower()}"
+    return sum(1 for p in pm2_procs if isinstance(p, dict)
+               and p.get("name") == name and p.get("status") == "online")
+
+
+def _worker_fields(ticker: str, pm2_procs: Optional[list]) -> dict:
+    count = _real_worker_count(ticker, pm2_procs)
+    return {
+        "worker_count": count,
+        "workers_known": count is not None,
+        "worker_active": None if count is None else count > 0,
+        "worker_status": "unknown" if count is None else ("online" if count > 0 else "absent"),
+        "pm2_available": pm2_procs is not None,
+    }
+
+
+def _worker_text(count: Optional[int]) -> str:
+    if count is None:
+        return "workers unknown (PM2 unavailable)"
+    return f"workers={count}"
+
+
+def _needs_reconciliation(state: Optional[dict], reason: str = "") -> bool:
+    if not isinstance(state, dict):
+        return str(reason).startswith("reconciliation_required")
+    manual = state.get("manual_market") if isinstance(state.get("manual_market"), dict) else {}
+    live_funding = state.get("live_funding") if isinstance(state.get("live_funding"), dict) else {}
+    return bool(state.get("startup_blocked") is True
+                or state.get("status") == "reconciliation_required"
+                or live_funding.get("blocked")
+                or manual.get("status") in (
+                    "unknown", "blocked_unpaired", "blocked_binding",
+                    "blocked_preflight", "blocked_registration")
+                or str(reason).startswith("reconciliation_required"))
+
+
+def _canonical_json_sha(value) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _verify_reconciliation_receipt(ticker: str, proof: dict, closed: dict) -> tuple:
+    """Read-only verification of a reconciliation closure receipt and archive."""
+    try:
+        if not isinstance(proof, dict) or not isinstance(closed, dict):
+            return False, "closed receipt or proof missing"
+        meta = closed.get("reconciliation")
+        if not isinstance(meta, dict):
+            return False, "reconciliation metadata missing"
+        if (meta.get("owner_id") != proof.get("id")
+                or proof.get("ticker") != ticker
+                or meta.get("ticker") not in (None, ticker)):
+            return False, "reconciliation owner/ticker mismatch"
+        if meta.get("flat") is not True:
+            return False, "reconciliation flat not proven"
+        if meta.get("ordinary_orders") != 0 or meta.get("conditional_orders") != 0:
+            return False, "reconciliation orders not zero"
+        decision = meta.get("decision_id")
+        manifest_sha = meta.get("manifest_sha256")
+        archive_raw = meta.get("archive_dir")
+        if not isinstance(decision, str) or not decision.strip():
+            return False, "reconciliation decision id missing"
+        if not isinstance(manifest_sha, str) or len(manifest_sha) != 64:
+            return False, "reconciliation manifest sha missing"
+        if not isinstance(archive_raw, str) or not archive_raw:
+            return False, "reconciliation archive dir missing"
+        account_wallet = closed.get("account_wallet")
+        accounting = meta.get("accounting")
+        if account_wallet in (None, "") or not isinstance(accounting, dict):
+            return False, "reconciliation accounting missing"
+        if str(accounting.get("actual_account_wallet")) != str(account_wallet):
+            return False, "reconciliation account wallet mismatch"
+        archive = Path(archive_raw).resolve()
+        history_root = (PROJECT_PATH / "history").resolve()
+        try:
+            archive.relative_to(history_root)
+        except ValueError:
+            return False, "reconciliation archive outside history root"
+        manifest_path = archive / "manifest.json"
+        if not manifest_path.is_file():
+            return False, "reconciliation archive manifest missing"
+        if hashlib.sha256(manifest_path.read_bytes()).hexdigest() != manifest_sha:
+            return False, "reconciliation archive manifest sha mismatch"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            return False, "reconciliation archive manifest invalid"
+        order_id = meta.get("order_fills", {}).get("order_id") if isinstance(meta.get("order_fills"), dict) else None
+        if (manifest.get("schema") != "btw-reconciliation-archive-v1"
+                or manifest.get("ticker") != ticker
+                or manifest.get("owner_id") != proof.get("id")
+                or manifest.get("decision_id") != decision
+                or manifest.get("order_id") != order_id or order_id is None):
+            return False, "reconciliation archive manifest identity mismatch"
+        evidence = manifest.get("evidence")
+        if not isinstance(evidence, dict) or set(evidence) != {
+                "config", "attempt", "state", "wallet", "alert", "ledger"}:
+            return False, "reconciliation archive evidence set invalid"
+        expected_files = {"manifest.json"}
+        for key, item in evidence.items():
+            if (not isinstance(item, dict) or not isinstance(item.get("file"), str)
+                    or not isinstance(item.get("sha256"), str)):
+                return False, f"reconciliation archive evidence entry invalid: {key}"
+            rel_path = Path(item["file"])
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                return False, f"reconciliation archive evidence path invalid: {key}"
+            target = (archive / rel_path).resolve()
+            try:
+                target.relative_to(archive / "evidence")
+            except ValueError:
+                return False, f"reconciliation archive evidence outside evidence dir: {key}"
+            if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != item["sha256"]:
+                return False, f"reconciliation archive evidence missing or modified: {key}"
+            expected_files.add(rel_path.as_posix())
+        actual_files = {p.relative_to(archive).as_posix() for p in archive.rglob("*") if p.is_file()}
+        if actual_files != expected_files:
+            return False, "reconciliation archive file set mismatch"
+        archived_state = _read_json(archive / evidence["state"]["file"])
+        archived_wallet = _read_json(archive / evidence["wallet"]["file"])
+        if archived_state is None or archived_wallet is None:
+            return False, "reconciliation archive state/wallet unreadable"
+        if closed.get("state") != archived_state or closed.get("wallet") != archived_wallet:
+            return False, "reconciliation receipt differs from archive state/wallet"
+        manifest_recon = manifest.get("reconciliation")
+        if not isinstance(manifest_recon, dict):
+            return False, "reconciliation archive manifest reconciliation missing"
+        for key in ("order_fills", "history", "accounting"):
+            if key not in manifest_recon or key not in meta:
+                return False, f"reconciliation receipt {key} missing with archived manifest"
+            if _canonical_json_sha(manifest_recon[key]) != _canonical_json_sha(meta[key]):
+                return False, f"reconciliation receipt {key} mismatch with archived manifest"
+        if (manifest.get("accepted_attempt_sha256") != meta.get("accepted_attempt_sha256")
+                or manifest.get("accepted_attempt_sha256") is None):
+            return False, "reconciliation receipt accepted attempt SHA mismatch"
+        for key in ("fresh_snapshot", "fresh_process"):
+            if key in manifest or key in meta:
+                if (key not in manifest or key not in meta
+                        or _canonical_json_sha(manifest[key]) != _canonical_json_sha(meta[key])):
+                    return False, f"reconciliation receipt {key} mismatch with archived manifest"
+        return True, ""
+    except Exception as error:
+        return False, f"reconciliation archive verification failed: {type(error).__name__}"
+
+
 def _classify_real(ticker: str, state: Optional[dict], shadow: Optional[dict]) -> tuple:
     """Read-only REAL classification: active / closed / unknown."""
     try:
@@ -159,7 +309,7 @@ def _classify_real(ticker: str, state: Optional[dict], shadow: Optional[dict]) -
         return "unknown", f"REAL ledger/marker unavailable: {type(error).__name__}"
     if not isinstance(state, dict) or not isinstance(shadow, dict):
         if active_rows and active_rows[0]["proof"].get("ticker") == ticker:
-            return "unknown", "active REAL owner snapshot missing"
+            return "unknown", "reconciliation_required: active REAL owner snapshot missing"
         return "unknown", "missing or invalid state/shadow snapshot"
     if state.get("base_ticker") != ticker or shadow.get("base_ticker") != ticker:
         return "unknown", "state/shadow ticker mismatch"
@@ -173,8 +323,11 @@ def _classify_real(ticker: str, state: Optional[dict], shadow: Optional[dict]) -
         proof = active_rows[0]["proof"]
         if marker is not None:
             return "unknown", "stop marker present for active owner"
-        if (allocation != proof or live_funding.get("blocked") or state.get("startup_blocked")
-                or state.get("trailing_stop_triggered")
+        if (allocation != proof or live_funding.get("blocked")
+                or state.get("startup_blocked")
+                or state.get("status") == "reconciliation_required"):
+            return "unknown", "reconciliation_required: active REAL owner blocked/unknown; manual reconciliation required"
+        if (state.get("trailing_stop_triggered")
                 or (state.get("live_close") or {}).get("status") == "complete"):
             return "unknown", "active owner/snapshot mismatch or terminal state"
         return "active", ""
@@ -184,6 +337,15 @@ def _classify_real(ticker: str, state: Optional[dict], shadow: Optional[dict]) -
     proof, closed = matches[0]["proof"], matches[0]["closed"]
     if not isinstance(closed, dict):
         return "unknown", "closed receipt missing terminal payload"
+    if "reconciliation" in closed:
+        ok, why = _verify_reconciliation_receipt(ticker, proof, closed)
+        if not ok:
+            return "unknown", f"reconciliation receipt verification failed: {why}"
+        if not isinstance(state, dict) or state.get("base_ticker") != ticker:
+            return "unknown", "current state missing or ticker mismatch"
+        if not _flat_positions(closed.get("wallet"), ticker) or not _flat_positions(shadow, ticker):
+            return "unknown", "reconciliation flat positions not confirmed"
+        return "closed", "reconciliation closed receipt verified"
     closed_at = closed.get("closed_at")
     if type(closed_at) not in (int, float) or not math.isfinite(closed_at) or closed_at <= 0:
         return "unknown", "closed receipt timestamp invalid"
@@ -231,6 +393,7 @@ def get_system_overview() -> dict:
 
     # PM2 процессы
     pm2_procs = _get_pm2_list()
+    pm2_available = pm2_procs is not None
     try:
         from .swarm_history import reconstruct
     except ImportError:
@@ -255,7 +418,7 @@ def get_system_overview() -> dict:
     for t in paper_tickers:
         paper_bots.append(_get_ticker_summary(t, "paper"))
 
-    real_entries = [_get_ticker_summary(t, "real") for t in real_tickers]
+    real_entries = [_get_ticker_summary(t, "real", pm2_procs=pm2_procs) for t in real_tickers]
     real_bots = [b for b in real_entries if b.get("classification") in ("active", "unknown")]
     closed_real_bots = [b for b in real_entries if b.get("classification") == "closed"]
     active_real_bots = [b for b in real_entries if b.get("classification") == "active"]
@@ -266,8 +429,8 @@ def get_system_overview() -> dict:
     total_initial = sum(b.get("initial_capital", 0) for b in active_real_bots)
 
     # Supervisor статус
-    supervisor_status = "offline"
-    for p in pm2_procs:
+    supervisor_status = "unknown" if pm2_procs is None else "offline"
+    for p in pm2_procs or []:
         if p.get("name") == "supervisor-service":
             supervisor_status = p.get("status", "unknown")
             break
@@ -292,13 +455,16 @@ def get_system_overview() -> dict:
         "paper_curve": curve,
         "real_bots": real_bots,
         "closed_real_bots": closed_real_bots,
-        "pm2_processes": pm2_procs,
+        "pm2_processes": pm2_procs or [],
+        "pm2_available": pm2_available,
         "alerts": _get_alerts(paper_bots, real_bots, pm2_procs),
     }
 
 
-def _get_ticker_summary(ticker: str, mode: str) -> dict:
-    """Краткая сводка по тикеру."""
+def _get_ticker_summary(ticker: str, mode: str, pm2_procs=_PM2_UNSET) -> dict:
+    """Short ticker summary with explicit reconciliation/stale markers for REAL."""
+    if mode == "real" and pm2_procs is _PM2_UNSET:
+        pm2_procs = _get_pm2_list()
     state = _read_json(STATE_PATH / f"{mode}_state_{ticker}.json")
     shadow = _read_json(STATE_PATH / (f"paper_shadow_{ticker}.json" if mode == "paper" else f"shadow_state_{ticker}.json"))
 
@@ -306,10 +472,13 @@ def _get_ticker_summary(ticker: str, mode: str) -> dict:
         if mode == "real":
             classification, reason = _classify_real(ticker, None, shadow)
             positions = shadow.get("positions", {}) if isinstance(shadow, dict) else {}
+            reconciliation_required = reason.startswith("reconciliation_required")
+            worker_info = _worker_fields(ticker, pm2_procs)
+            status = "reconciliation_required" if reconciliation_required else classification
             return {
                 "ticker": ticker,
                 "mode": mode,
-                "status": "unknown",
+                "status": status,
                 "tpv": 0.0,
                 "initial_capital": 0.0,
                 "pnl": 0.0,
@@ -321,6 +490,11 @@ def _get_ticker_summary(ticker: str, mode: str) -> dict:
                 "last_update": "",
                 "classification": classification,
                 "classification_reason": reason,
+                "reconciliation_required": reconciliation_required,
+                "blocked": reconciliation_required or classification == "unknown",
+                **worker_info,
+                "tpv_current": False,
+                "tpv_note": "stale/unverified snapshot TPV, not current",
             }
         return {"ticker": ticker, "mode": mode, "status": "no_state"}
 
@@ -334,9 +508,13 @@ def _get_ticker_summary(ticker: str, mode: str) -> dict:
     heartbeat_ok, heartbeat_age = _check_heartbeat(ticker, mode, state)
     classification, reason = None, ""
 
-    # Статус
+    # Status
+    reconciliation_required = False
+    worker_info = {}
     if mode == "real":
         classification, reason = _classify_real(ticker, state, shadow)
+        reconciliation_required = (classification == "unknown"
+                                   and _needs_reconciliation(state, reason))
         status = "active" if classification == "active" else classification
         if classification == "closed":
             heartbeat_ok, heartbeat_age = False, None
@@ -344,6 +522,10 @@ def _get_ticker_summary(ticker: str, mode: str) -> dict:
             status = "stale" if not heartbeat_ok else "ok"
             if state.get("pnl_guard_active"):
                 status = "pnl_guard"
+        elif reconciliation_required:
+            status = "reconciliation_required"
+            heartbeat_ok, heartbeat_age = False, None
+        worker_info = _worker_fields(ticker, pm2_procs)
     else:
         status = "ok"
         if not heartbeat_ok:
@@ -351,7 +533,7 @@ def _get_ticker_summary(ticker: str, mode: str) -> dict:
         if state.get("pnl_guard_active"):
             status = "pnl_guard"
 
-    # Позиции из shadow
+    # Positions from shadow
     positions = {}
     if shadow:
         positions = shadow.get("positions", shadow.get("pos", {}))
@@ -373,6 +555,14 @@ def _get_ticker_summary(ticker: str, mode: str) -> dict:
     if mode == "real":
         result["classification"] = classification
         result["classification_reason"] = reason
+        result["reconciliation_required"] = reconciliation_required
+        result["blocked"] = reconciliation_required or classification == "unknown"
+        result.update(worker_info)
+        result["tpv_current"] = classification == "active"
+        result["tpv_note"] = (None if classification == "active" else
+                              ("reconciliation_required: stale snapshot TPV, not current"
+                               if reconciliation_required else
+                               "stale/unverified snapshot TPV, not current"))
     return result
 
 
@@ -416,31 +606,47 @@ def _get_alerts(paper_bots: list, real_bots: list, pm2_procs: list) -> list:
     """Сбор алертов."""
     alerts = []
 
-    # Supervisor
-    sup = next(
-        (p for p in pm2_procs if p.get("name") == "supervisor-service"), None
-    )
-    if not sup:
+    # Supervisor status (PM2 unavailable is unknown, not zero workers)
+    if pm2_procs is None:
         alerts.append({
             "level": "critical",
-            "message": "Supervisor не найден в PM2",
+            "message": "PM2 status unavailable; worker state unknown",
         })
-    elif sup.get("status") != "online":
-        alerts.append({
-            "level": "critical",
-            "message": f"Supervisor статус: {sup.get('status')}",
-        })
+    else:
+        sup = next(
+            (p for p in pm2_procs if p.get("name") == "supervisor-service"), None
+        )
+        if not sup:
+            alerts.append({
+                "level": "critical",
+                "message": "Supervisor not found in PM2",
+            })
+        elif sup.get("status") != "online":
+            alerts.append({
+                "level": "critical",
+                "message": f"Supervisor status: {sup.get('status')}",
+            })
 
     # Real bots
     for bot in real_bots:
         if bot.get("classification") == "unknown":
-            alerts.append({
-                "level": "warning",
-                "message": (
-                    f"REAL {bot['ticker']}: classification unknown "
-                    f"({bot.get('classification_reason', 'unconfirmed')})"
-                ),
-            })
+            if bot.get("reconciliation_required"):
+                alerts.append({
+                    "level": "warning",
+                    "message": (
+                        f"REAL {bot['ticker']}: reconciliation_required/blocked "
+                        f"({bot.get('classification_reason', 'unconfirmed')}); "
+                        f"{_worker_text(bot.get('worker_count'))}"
+                    ),
+                })
+            else:
+                alerts.append({
+                    "level": "warning",
+                    "message": (
+                        f"REAL {bot['ticker']}: classification unknown "
+                        f"({bot.get('classification_reason', 'unconfirmed')})"
+                    ),
+                })
         if bot.get("classification") != "active":
             continue
         if bot.get("status") == "stale":
@@ -466,14 +672,14 @@ def _get_alerts(paper_bots: list, real_bots: list, pm2_procs: list) -> list:
 
 
 def get_ticker_details(mode: str, ticker: str) -> dict:
-    """Детальная информация по тикеру."""
+    """Detailed ticker view with explicit REAL reconciliation/worker markers."""
     state = _read_json(STATE_PATH / f"{mode}_state_{ticker}.json")
     shadow = _read_json(STATE_PATH / (f"paper_shadow_{ticker}.json" if mode == "paper" else f"shadow_state_{ticker}.json"))
+    pm2_procs = _get_pm2_list()
 
-    # PM2 процесс
     pm2_proc = None
     pm2_name = f"{mode}-{ticker.removesuffix('USDT').lower()}"
-    for p in _get_pm2_list():
+    for p in pm2_procs or []:
         if p.get("name") == pm2_name:
             pm2_proc = p
             break
@@ -482,6 +688,14 @@ def get_ticker_details(mode: str, ticker: str) -> dict:
         if mode != "real" or ticker not in _active_real_owner_tickers():
             return {"error": f"State file not found for {mode}/{ticker}"}
         classification, reason = _classify_real(ticker, None, shadow)
+        reconciliation_required = reason.startswith("reconciliation_required")
+        worker_info = _worker_fields(ticker, pm2_procs)
+        status = "reconciliation_required" if reconciliation_required else classification
+        warning = (f"REAL reconciliation_required/blocked: {reason}; "
+                   f"{_worker_text(worker_info['worker_count'])}"
+                   if reconciliation_required else
+                   f"REAL classification unknown: {reason}; "
+                   f"{_worker_text(worker_info['worker_count'])}")
         return {
             "ticker": ticker,
             "mode": mode,
@@ -492,13 +706,15 @@ def get_ticker_details(mode: str, ticker: str) -> dict:
             "log_tail": get_log_tail(mode, ticker, 150).get("lines", []),
             "classification": classification,
             "classification_reason": reason,
-            "warning": f"REAL classification unknown: {reason}",
+            "status": status,
+            "reconciliation_required": reconciliation_required,
+            "blocked": reconciliation_required or classification == "unknown",
+            **worker_info,
+            "tpv_current": False,
+            "warning": warning,
         }
 
-    # Heartbeat
     hb_ok, hb_age = _check_heartbeat(ticker, mode, state)
-
-    # Последние записи лога
     log_tail = get_log_tail(mode, ticker, 150).get("lines", [])
     result = {
         "ticker": ticker,
@@ -511,16 +727,27 @@ def get_ticker_details(mode: str, ticker: str) -> dict:
     }
     if mode == "real":
         classification, reason = _classify_real(ticker, state, shadow)
+        reconciliation_required = (classification == "unknown"
+                                   and _needs_reconciliation(state, reason))
+        worker_info = _worker_fields(ticker, pm2_procs)
         result["classification"] = classification
         result["classification_reason"] = reason
+        result["status"] = ("reconciliation_required" if reconciliation_required
+                            else ("active" if classification == "active" else classification))
+        result["reconciliation_required"] = reconciliation_required
+        result["blocked"] = reconciliation_required or classification == "unknown"
+        result.update(worker_info)
+        result["tpv_current"] = classification == "active"
         if classification == "closed":
             result["heartbeat"] = {"ok": False, "age_sec": None}
         if classification == "unknown":
-            result["warning"] = f"REAL classification unknown: {reason}"
+            result["warning"] = (
+                f"REAL reconciliation_required/blocked: {reason}; "
+                f"{_worker_text(worker_info['worker_count'])}"
+                if reconciliation_required else
+                f"REAL classification unknown: {reason}; "
+                f"{_worker_text(worker_info['worker_count'])}")
     return result
-
-
-# ─── History ──────────────────────────────────────────────────
 
 
 def get_history_data() -> dict:
@@ -550,6 +777,7 @@ def get_history_data() -> dict:
             ),
             "classification": classification,
             "classification_reason": reason,
+            "reconciliation_verified": classification == "closed" and reason.startswith("reconciliation closed receipt"),
         })
 
     return {"history": history, "timestamp": datetime.now().isoformat()}
@@ -589,14 +817,16 @@ def get_log_tail(
 
 
 def get_pm2_processes() -> list:
-    """Список PM2 процессов."""
-    return _get_pm2_list()
+    """PM2 list for API compatibility; None unavailable is returned as empty list."""
+    return _get_pm2_list() or []
 
 
-def _get_pm2_list() -> list:
-    """Получить список PM2 процессов."""
+def _get_pm2_list():
+    """Return PM2 rows, or None when PM2 status is unavailable (never fake zero)."""
     try:
         procs = read_pm2_status()
+        if not isinstance(procs, list):
+            return None
         return [
             {
                 "name": p.get("name", ""),
@@ -608,12 +838,8 @@ def _get_pm2_list() -> list:
             }
             for p in procs
         ]
-    except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError, RuntimeError, ValueError):
-        pass
-    return []
-
-
-# ─── Config (read-only) ───────────────────────────────────────
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError, RuntimeError, ValueError, TypeError):
+        return None
 
 
 def get_config_summary() -> dict:

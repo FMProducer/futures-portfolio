@@ -231,20 +231,29 @@ function updateBotsTable(tableId, bots) {
     }
 
     tbody.innerHTML = bots.map(bot => {
-        const statusClass = bot.status === 'ok' ? 'badge-ok' :
+        const reconciliation = bot.reconciliation_required === true || bot.status === 'reconciliation_required';
+        const statusClass = reconciliation ? 'badge-reconciliation' :
+                           bot.status === 'ok' ? 'badge-ok' :
                            bot.status === 'stale' ? 'badge-stale' :
                            bot.status === 'pnl_guard' ? 'badge-pnl-guard' : 'badge-offline';
         const pnlClass = bot.pnl >= 0 ? 'pnl-positive' : 'pnl-negative';
-        const hbText = bot.heartbeat_ok ? '✅' : `⚠️ ${bot.heartbeat_age_sec || '?'}s`;
+        const workersKnown = bot.workers_known !== false && bot.worker_count !== null && bot.worker_count !== undefined;
+        const hbText = reconciliation
+            ? (workersKnown ? `${bot.worker_count || 0} workers` : 'workers unknown (PM2 unavailable)')
+            : (bot.heartbeat_ok ? '✅' : `⚠️ ${bot.heartbeat_age_sec || '?'}s`);
+        const tpvText = bot.tpv_current === false
+            ? `${formatUsd(bot.tpv)} <span class="badge badge-stale" title="Stale snapshot TPV; not current">stale, not current</span>`
+            : formatUsd(bot.tpv);
+        const statusTitle = escapeHtml(bot.classification_reason || bot.tpv_note || '');
 
         return `
-            <tr>
+            <tr data-reconciliation="${reconciliation ? 'true' : 'false'}" data-workers-known="${workersKnown ? 'true' : 'false'}">
                 <td><strong><a href="/ticker/${bot.mode}/${bot.ticker}" style="color:var(--text-primary);text-decoration:none">${bot.ticker}</a></strong></td>
-                <td>${formatUsd(bot.tpv)}</td>
+                <td>${tpvText}</td>
                 <td class="${pnlClass}">${formatUsd(bot.pnl)} (${bot.pnl_pct > 0 ? '+' : ''}${bot.pnl_pct}%)</td>
                 <td>${bot.cycles || 0}</td>
                 <td>${hbText}</td>
-                <td><span class="badge ${statusClass}">${bot.status}</span></td>
+                <td><span class="badge ${statusClass}" title="${statusTitle}">${bot.status}</span></td>
                 <td>
                     <a href="/ticker/${bot.mode}/${bot.ticker}" class="btn btn-sm btn-outline">📊</a>
                     <a href="/logs/${bot.mode}/${bot.ticker}" class="btn btn-sm btn-outline">📜</a>
