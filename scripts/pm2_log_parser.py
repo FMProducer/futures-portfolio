@@ -34,10 +34,10 @@ PM2_LOGS_DIR = r"C:\Users\svsma\.pm2\logs"
 # === Regex Patterns ===
 HEARTBEAT_PATTERN = re.compile(
     r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ INFO: Heartbeat: "
-    r"TPV=([\d.]+) \| PnL=([+-]?[\d.]+)"
+    r"TPV=([+-]?[\d.]+)(?: \| SAFE:[\d.]+)? \| PnL=([+-]?[\d.]+)"
 )
 REBALANCE_PATTERN = re.compile(
-    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ INFO: Rebalance #(\d+) complete\. TPV: ([\d.]+)"
+    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ INFO: Rebalance #(\d+) complete\. TPV: ([+-]?[\d.]+)"
 )
 TRADE_PATTERN = re.compile(
     r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ INFO: 📝 (REAL|PAPER): "

@@ -13,15 +13,16 @@ def parse_rebalance_log(file_path):
 
     # Regex patterns
     # New detailed heartbeat: TPV=114.86 | PnL=-0.14 | ARUSDT=2.263 | L:26.8% [-0.2%] {+30.77$} | S:34.3% [+0.3%] {+39.40$} | V:35.0% [+0.0%] {+40.21$} | C:3.9% {4.50$}
+    weight = r"([+-]?[\d.]+%|N/A)"
     heartbeat_full_ptrn = re.compile(
         r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) INFO: Heartbeat: "
-        r"TPV=([\d.]+) \| PnL=([+\d.-]+) \| ([A-Z]+)=([\d.]+) \| "
-        r"L:([\d.]+)%.*?\| S:([\d.]+)%.*?\| V:([\d.]+)%.*?\| C:([\d.]+)%"
+        r"TPV=([+-]?[\d.]+)(?: \| SAFE:[\d.]+)? \| PnL=([+\d.-]+) \| ([A-Z0-9]+)=([\d.eE+-]+) \| "
+        rf"L:{weight}.*?\| S:{weight}.*?\| V:{weight}.*?\| C:{weight}"
     )
     # Simplified heartbeat (no weights): TPV=114.86 | PnL=-0.14 | ARUSDT=2.25576 | Cycles=1
     heartbeat_simple_ptrn = re.compile(
         r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) INFO: Heartbeat: "
-        r"TPV=([\d.]+) \| PnL=([+\d.-]+) \| ([A-Z]+)=([\d.]+) \| Cycles=(\d+)"
+        r"TPV=([+-]?[\d.]+) \| PnL=([+\d.-]+) \| ([A-Z0-9]+)=([\d.eE+-]+) \| Cycles=(\d+)"
     )
     # Old-style heartbeat (Balance=...): Balance=xxx | SAFE:xxx | TICKER=price | L:x% S:y% V:z% C:w%
     heartbeat_old_ptrn = re.compile(
@@ -30,10 +31,10 @@ def parse_rebalance_log(file_path):
         r"L:([\d.]+)% S:([\d.]+)% V:([\d.]+)% C:([\d.]+)%"
     )
     tpv_update_ptrn = re.compile(
-        r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) INFO: Rebalance #(\d+) complete\. TPV: ([\d.]+)"
+        r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) INFO: Rebalance #(\d+) complete\. TPV: ([+-]?[\d.]+)"
     )
     # TPV standalone line (no timestamp — use last known timestamp)
-    tpv_standalone_ptrn = re.compile(r"^TPV: ([\d.]+)")
+    tpv_standalone_ptrn = re.compile(r"^TPV: ([+-]?[\d.]+)")
     # Trade: 📝 PAPER: BUY 68.6 ARUSDT_LONG @ 2.263  OR  PAPER: SELL ...
     trade_ptrn = re.compile(
         r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) INFO: .*PAPER: (BUY|SELL) ([\d.]+) ([A-Z_]+) @ ([\d.eE+-]+)"
@@ -69,15 +70,16 @@ def parse_rebalance_log(file_path):
                 ts_str, tpv, pnl, ticker, price, l_w, s_w, v_w, c_w = m.groups()
                 ts = pd.to_datetime(ts_str)
                 last_ts = ts
+                weights = {
+                    leg: None if value == "N/A" or float(tpv) <= 0 else float(value[:-1])
+                    for leg, value in zip("LSVC", (l_w, s_w, v_w, c_w))
+                }
                 data.append({
                     'timestamp': ts,
                     'tpv': float(tpv),
                     'pnl': float(pnl),
                     'price': float(price),
-                    'L': float(l_w),
-                    'S': float(s_w),
-                    'V': float(v_w),
-                    'C': float(c_w),
+                    **weights,
                     'type': 'heartbeat_full'
                 })
                 continue
@@ -177,10 +179,11 @@ def parse_rebalance_log(file_path):
     if 'timestamp' in df.columns:
         df = df.sort_values('timestamp')
 
-    # Handle outliers in TPV to prevent scale distortion
-    if not df.empty:
-        initial_tpv = df[df['tpv'].notna()]['tpv'].iloc[0] if not df[df['tpv'].notna()].empty else 65.0
-        df.loc[(df['tpv'] < initial_tpv * 0.5) | (df['tpv'] > initial_tpv * 2.0), 'tpv'] = None
+    # Keep signed and zero TPV observations; only positive points have a scale reference.
+    positive = df['tpv'] > 0
+    if positive.any():
+        initial_tpv = df.loc[positive, 'tpv'].iloc[0]
+        df.loc[positive & ((df['tpv'] < initial_tpv * 0.5) | (df['tpv'] > initial_tpv * 2.0)), 'tpv'] = None
 
     # Forward fill TPV and Price to have them on all rows
     df['tpv'] = df['tpv'].ffill()

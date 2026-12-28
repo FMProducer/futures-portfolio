@@ -67,7 +67,8 @@ def test_negative_cash_preserves_equity_but_provides_no_funds(sample_params, tar
     calc = PortfolioCalculator(**sample_params)
     result = calc.calculate_rebalance(targets, 0.04, 0.04, calc.tpv)
 
-    assert result["val_cash"] == -1000
+    assert result["signed_cash"] == -1000
+    assert result["val_cash"] == 0
     assert result["available_funds"] == 0
     assert result["total_tpv"] == 7000
 
@@ -240,10 +241,9 @@ def test_edge_cases(targets):
     
     # initial TPV=0
     calc = PortfolioCalculator(positions={}, spot_price=50000.0, real_equity=0.0, virt_qty=0.0, initial_capital=0.0)
-    assert float(calc.tpv) == 1e-9
-    
-    # shares sum to 100%
-    assert float(calc.share_long_pct + calc.share_short_pct + calc.share_virt_pct + calc.share_cash_pct) == 100.0
+    assert calc.tpv == 0
+    assert all(share is None for share in (
+        calc.share_long_pct, calc.share_short_pct, calc.share_virt_pct, calc.share_cash_pct))
 
 def test_virt_pnl_paths(targets):
     # [NEW MODEL] VIRTUAL = чистый USDT-кэш. PnL всегда 0 (нет price-linked revaluation).

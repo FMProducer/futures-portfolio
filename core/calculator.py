@@ -119,9 +119,6 @@ class PortfolioCalculator:
         self.raw_tpv = self.real_equity + mtm_pnl_l + mtm_pnl_s + self.virt_value
         self.tpv = self.raw_tpv
 
-        if self.tpv == 0:
-            self.tpv = Decimal('1e-9')
-
         self.total_tpv = self.tpv + self.siphoning_reserve
 
         # Total PnL = Sum of all contributions
@@ -145,6 +142,12 @@ class PortfolioCalculator:
         self.raw_cash = (self.real_equity + self.virt_debt) - (margin_long + margin_short) - self.virt_debt
         self.val_cash = max(Decimal(0), self.raw_cash)
 
+        # Signed equity is useful for accounting, but nonpositive equity cannot define weights.
+        if self.tpv <= 0:
+            self.share_long_raw = self.share_short_raw = self.share_virt_raw = self.share_cash_raw = None
+            self.share_long_pct = self.share_short_pct = self.share_virt_pct = self.share_cash_pct = None
+            return
+
         # 6. Shares calculation (Capital weights against true TPV)
         self.share_long_raw = (self.val_long / self.tpv)
         self.share_short_raw = (self.val_short / self.tpv)
@@ -161,9 +164,8 @@ class PortfolioCalculator:
         total_pct = self.share_long_pct + self.share_short_pct + self.share_virt_pct + self.share_cash_pct
         if self.raw_cash >= 0 and total_pct != Decimal('100.00'):
             diff = Decimal('100.00') - total_pct
-            # Apply rounding to the largest weight; retain the existing zero-equity cash convention.
             legs = ("share_long_pct", "share_short_pct", "share_virt_pct", "share_cash_pct")
-            largest = max(legs, key=lambda leg: abs(getattr(self, leg))) if self.raw_tpv else "share_cash_pct"
+            largest = max(legs, key=lambda leg: abs(getattr(self, leg)))
             setattr(self, largest, getattr(self, largest) + diff)
 
     def nav_bias_side(self, targets, threshold):
@@ -216,7 +218,7 @@ class PortfolioCalculator:
             "total_pnl_pct": float(self.total_pnl_pct)
         }
 
-    def calculate_deviations(self, targets: Dict[str, Dict], threshold_surplus: float, threshold_deficit: float, current_equity: Decimal, ignore_limits: bool = False, allow_surplus_sell: bool = True, force_block: bool = False, fuse_enabled: bool = True, share_trail: Dict = None, trail_distance: float = 0.0, share_basis_scale: float = 1.0) -> List[Dict]:
+    def calculate_deviations(self, targets: Dict[str, Dict], threshold_surplus: float, threshold_deficit: float, current_equity: Decimal, ignore_limits: bool = False, allow_surplus_sell: bool = True, force_block: bool = False, fuse_enabled: bool = True, share_trail: Dict = None, trail_distance: float = 0.0, share_basis_scale: float = 1.0) -> Dict:
         """
         Rebalance based on CAPITAL (Equity) deviations. 
         This allows the portfolio to harvest volatility profit.
@@ -236,6 +238,15 @@ class PortfolioCalculator:
         share_deficit = Decimal(str(threshold_deficit)) * scale
         share_distance = Decimal(str(trail_distance)) * scale
         valid_share_basis = self.raw_tpv > 0 and current_equity > 0
+        summary = {
+            "available_funds": float(max(Decimal('0'), self.val_cash)),
+            "tpv": float(self.tpv),
+            "total_tpv": float(self.total_tpv),
+        }
+        for leg in ("long", "short", "virt", "cash"):
+            key = f"share_{leg}_pct"
+            share = getattr(self, key)
+            summary[key] = None if share is None else float(share)
 
         # Trailing observation persists during WAIT/blocks: step before any
         # early return, readiness flags are only used by the action loop.
@@ -257,17 +268,7 @@ class PortfolioCalculator:
                 trail_flags[key] = None if flat else (red_ready, add_ready)
 
         if force_block or not valid_share_basis:
-            # Signed equity is valid for accounting, but cannot define allocation orders.
-            return {
-                "actions": [],
-                "available_funds": float(max(Decimal('0'), self.val_cash)),
-                "share_long_pct": float(self.share_long_pct),
-                "share_short_pct": float(self.share_short_pct),
-                "share_virt_pct": float(self.share_virt_pct),
-                "share_cash_pct": float(self.share_cash_pct),
-                "tpv": float(self.tpv),
-                "total_tpv": float(self.total_tpv),
-            }
+            return dict(summary, actions=[])
 
         dec_threshold_surplus = Decimal(str(threshold_surplus))
         dec_threshold_deficit = Decimal(str(threshold_deficit))
@@ -432,16 +433,7 @@ class PortfolioCalculator:
                 act["priority"] = 2
                 final_actions.append(act)
 
-        return {
-            "actions": final_actions,
-            "available_funds": float(max(Decimal('0'), self.val_cash)),
-            "tpv": float(self.tpv),
-            "total_tpv": float(self.total_tpv),
-            "share_long_pct": float(self.share_long_pct),
-            "share_short_pct": float(self.share_short_pct),
-            "share_virt_pct": float(self.share_virt_pct),
-            "share_cash_pct": float(self.share_cash_pct)
-        }
+        return dict(summary, actions=final_actions)
 
 
 def select_tick_actions(actions, initial_build, preferred_side=None, delta_bias_side=None):

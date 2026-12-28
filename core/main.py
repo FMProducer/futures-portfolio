@@ -797,6 +797,17 @@ async def _handle_liquidation_guard(
 
 
 
+def _format_share(percentage, digits=2):
+    return "N/A" if percentage is None else f"{percentage:.{digits}f}%"
+
+
+def _format_share_deviation(percentage, target):
+    if percentage is None:
+        return "N/A [N/A]"
+    deviation = Decimal(str(percentage)) - Decimal(str(target)) * 100
+    return f"{_format_share(percentage)} [{deviation:+.1f}%]"
+
+
 def record_bucket_normalization(state, bucket, raw, ticker, paper_mode, logger, notifier):
     key = f"{bucket.lower()}_normalization"
     previous = state.get(key, {})
@@ -2090,8 +2101,6 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
 
 
                 res_str = f" | SAFE:{siphoning_reserve:.2f}" if siphoning_reserve > 0 else ""
-                def get_dev(actual, target): return (actual - target) * 100
-
                 l_p, s_p, v_p = calc_res['share_long_pct'], calc_res['share_short_pct'], calc_res['share_virt_pct']
                 c_p = calc_res['share_cash_pct']
 
@@ -2105,10 +2114,10 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
 
                 h_msg = (
                     f"Heartbeat: TPV={tpv_active:.2f}{res_str} | PnL={total_pnl:+.2f} | {base_ticker}={price:.6g} | "
-                    f"L:{l_p:.2f}% [{get_dev(Decimal(str(l_p))/100, l_target):+.1f}%] {{{v_l:+.2f}$}} | "
-                    f"S:{s_p:.2f}% [{get_dev(Decimal(str(s_p))/100, s_target):+.1f}%] {{{v_s:+.2f}$}} | "
-                    f"V:{v_p:.2f}% [{get_dev(Decimal(str(v_p))/100, v_target):+.1f}%] {{{v_v:+.2f}$}} | "
-                    f"C:{c_p:.2f}% {{{v_c:.2f}$}} | Bar={strategy_bar_ms}"
+                    f"L:{_format_share_deviation(l_p, l_target)} {{{v_l:+.2f}$}} | "
+                    f"S:{_format_share_deviation(s_p, s_target)} {{{v_s:+.2f}$}} | "
+                    f"V:{_format_share_deviation(v_p, v_target)} {{{v_v:+.2f}$}} | "
+                    f"C:{_format_share(c_p)} {{{v_c:.2f}$}} | Bar={strategy_bar_ms}"
                 )
                 logger.info(h_msg)
 
@@ -3051,7 +3060,9 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                 if any_success:
                     summary_msg = (
                         f"<b>✅ Rebalance #{cycles} Complete</b>: <code>{base_ticker}</code>\n"
-                        f"New Shares: L:{safe_calc_res['share_long_pct']:.1f}% S:{safe_calc_res['share_short_pct']:.1f}% V:{safe_calc_res['share_virt_pct']:.1f}%\n"
+                        f"New Shares: L:{_format_share(safe_calc_res['share_long_pct'], 1)} "
+                        f"S:{_format_share(safe_calc_res['share_short_pct'], 1)} "
+                        f"V:{_format_share(safe_calc_res['share_virt_pct'], 1)}\n"
                         f"TPV: <code>{float(safe_calc.tpv):.2f} USDT</code> | SAFE: {siphoning_reserve:.2f}"
                     )
                     logger.info(f"Rebalance #{cycles} complete. TPV: {float(safe_calc.tpv):.2f} | SAFE: {siphoning_reserve:.2f}")
