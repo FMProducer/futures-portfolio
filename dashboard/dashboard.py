@@ -12,9 +12,7 @@
 import json
 import logging
 import os
-import subprocess
 import sys
-import time
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
@@ -62,10 +60,6 @@ from flask import (
 # ─── App factory ──────────────────────────────────────────────
 
 
-# Rate limiting for PM2 restart actions (30 seconds cooldown per process)
-_PM2_RESTART_COOLDOWN = 30
-_last_pm2_restart: dict[str, float] = {}
-
 def create_app():
     app = Flask(
         __name__,
@@ -93,16 +87,6 @@ def create_app():
             if not session.get("authenticated"):
                 flash("Требуется авторизация", "warning")
                 return redirect(url_for("login"))
-            return f(*args, **kwargs)
-        return decorated
-
-    def csrf_protected(f):
-        @wraps(f)
-        def decorated(*args, **kwargs):
-            if request.method == "POST":
-                token = request.headers.get("X-CSRF-Token", "")
-                if token != session.get("csrf_token", ""):
-                    return jsonify({"error": "CSRF validation failed"}), 403
             return f(*args, **kwargs)
         return decorated
 
@@ -150,7 +134,7 @@ def create_app():
         return render_template(
             "dashboard.html",
             refresh_sec=config["refresh"]["dashboard_sec"],
-            control_enabled=config["control"]["enabled"],
+            control_enabled=False,
         )
 
     @app.route("/ticker/<mode>/<ticker>")
@@ -160,7 +144,7 @@ def create_app():
             "ticker.html",
             mode=mode, ticker=ticker,
             refresh_sec=config["refresh"]["ticker_sec"],
-            control_enabled=config["control"]["enabled"],
+            control_enabled=False,
         )
 
     @app.route("/history")
@@ -180,7 +164,7 @@ def create_app():
     @app.route("/settings")
     @login_required
     def settings():
-        return render_template("settings.html", config=config)
+        return render_template("settings.html", config={**config, "control": {"enabled": False, "allowed_commands": []}})
 
     @app.route("/health")
     def health():
@@ -263,115 +247,27 @@ def create_app():
 
     # ─── Control API ───────────────────────────────────────────
 
+    # This candidate deliberately has no process mutation capability.
+    # Auth/CSRF checks provide explicit denial responses; valid credentials
+    # cannot authorize any control operation. No request body or target is used.
+    def _reject_control():
+        if session.get("authenticated") is not True:
+            return jsonify({"success": False, "error": "Authentication required"}), 401
+        expected = session.get("csrf_token")
+        supplied = request.headers.get("X-CSRF-Token")
+        if (not isinstance(expected, str) or not expected.strip() or
+                not isinstance(supplied, str) or not supplied.strip() or
+                supplied != expected):
+            return jsonify({"success": False, "error": "CSRF validation failed"}), 403
+        return jsonify({"success": False, "error": "Dashboard control disabled: read-only policy"}), 403
+
     @app.route("/api/control/pm2", methods=["POST"])
-    @login_required
-    @csrf_protected
     def api_control_pm2():
-        if not config["control"]["enabled"]:
-            return jsonify({"error": "Control is disabled"}), 403
-
-        data = request.get_json()
-        action = data.get("action")
-        target = data.get("target")
-        ticker = data.get("ticker")
-
-        allowed = config["control"]["allowed_commands"]
-        if action not in allowed:
-            return jsonify({"error": f"Action '{action}' not allowed"}), 403
-
-        result = _execute_pm2_action(action, target, ticker)
-        app.logger.info(
-            f"Control: {action} {target} by {session.get('username')}"
-        )
-        return jsonify(result)
+        return _reject_control()
 
     @app.route("/api/control/emergency-stop", methods=["POST"])
-    @login_required
-    @csrf_protected
     def api_emergency_stop():
-        data = request.get_json()
-        ticker = data.get("ticker")
-        mode = data.get("mode", "real")
-
-        if not ticker:
-            return jsonify({"error": "Ticker required"}), 403
-
-        result = _execute_emergency_stop(ticker, mode)
-        app.logger.warning(
-            f"EMERGENCY STOP: {mode} {ticker} by {session.get('username')}"
-        )
-        return jsonify(result)
-
-    # ─── Control helpers ───────────────────────────────────────
-
-    def _execute_pm2_action(action, target, ticker=None):
-        # Rate limiting for restart action
-        if action == "pm2_restart":
-            now = time.time()
-            last = _last_pm2_restart.get(target, 0)
-            if now - last < _PM2_RESTART_COOLDOWN:
-                return {"error": f"Rate limited: {target} restarted {now - last:.1f}s ago, wait {_PM2_RESTART_COOLDOWN}s"}
-            _last_pm2_restart[target] = now
-
-        try:
-            if action == "pm2_start" and ticker:
-                cmd = [
-                    "pm2", "start", "core/main.py",
-                    "--name", f"paper-{ticker.lower()}",
-                    "--cwd", str(PROJECT_PATH),
-                    "--interpreter", "python",
-                    "--max-restarts", "10",
-                    "--min-uptime", "60000",
-                    "--", "--config", "config.json",
-                    "--ticker", ticker,
-                ]
-            elif action == "pm2_stop":
-                cmd = ["pm2", "stop", target]
-            elif action == "pm2_restart":
-                cmd = ["pm2", "restart", target, "--update-env"]
-            elif action == "pm2_delete":
-                cmd = ["pm2", "delete", target]
-            else:
-                return {"error": f"Unknown action: {action}"}
-
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=15
-            )
-            return {
-                "success": result.returncode == 0,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-            }
-        except subprocess.TimeoutExpired:
-            return {"error": "Command timed out"}
-        except Exception as e:
-            return {"error": str(e)}
-
-    def _execute_emergency_stop(ticker, mode):
-        results = []
-        try:
-            process_name = f"{mode}-{ticker.lower()}"
-            r = subprocess.run(
-                ["pm2", "stop", process_name],
-                capture_output=True, text=True, timeout=10
-            )
-            results.append({
-                "step": "pm2_stop", "success": r.returncode == 0
-            })
-
-            r = subprocess.run(
-                ["pm2", "delete", process_name],
-                capture_output=True, text=True, timeout=10
-            )
-            results.append({
-                "step": "pm2_delete", "success": r.returncode == 0
-            })
-
-            return {"success": True, "steps": results}
-        except Exception as e:
-            return {"error": str(e), "steps": results}
-
-    # ─── Error handlers ────────────────────────────────────────
+        return _reject_control()
 
     @app.errorhandler(404)
     def not_found(e):

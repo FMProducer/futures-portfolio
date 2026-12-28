@@ -24,16 +24,19 @@
         <h1>📊 История PnL</h1>
 
         <section class="section">
-            <h2 class="section-title">Real Bots — Текущее состояние</h2>
+            <h2 class="section-title">Real Bots — Текущее состояние и закрытые аллокации</h2>
+            <p id="history-source-status" role="status"></p>
             <div class="table-responsive">
                 <table class="table" id="history-table">
                     <thead>
                         <tr>
                             <th>Тикер</th>
-                            <th>Дата</th>
+                            <th>Owner / Allocation</th>
+                            <th>Дата / Close UTC</th>
+                            <th>Статус / источник</th>
                             <th>TPV</th>
                             <th>Initial</th>
-                            <th>PnL</th>
+                            <th>PnL / Closed Net</th>
                             <th>PnL %</th>
                         </tr>
                     </thead>

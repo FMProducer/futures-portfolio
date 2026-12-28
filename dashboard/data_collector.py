@@ -19,7 +19,8 @@ import os
 import subprocess
 import sys
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -297,10 +298,10 @@ def _verify_reconciliation_receipt(ticker: str, proof: dict, closed: dict) -> tu
         return False, f"reconciliation archive verification failed: {type(error).__name__}"
 
 
-def _classify_real(ticker: str, state: Optional[dict], shadow: Optional[dict]) -> tuple:
+def _classify_real(ticker: str, state: Optional[dict], shadow: Optional[dict], *, ledger_rows=None) -> tuple:
     """Read-only REAL classification: active / closed / unknown."""
     try:
-        rows = _real_ledger_rows()
+        rows = _real_ledger_rows() if ledger_rows is None else ledger_rows
         active_rows = [row for row in rows if row["active"] == 1]
         if len(active_rows) > 1:
             return "unknown", "multiple active REAL owners"
@@ -750,38 +751,305 @@ def get_ticker_details(mode: str, ticker: str) -> dict:
     return result
 
 
+def _history_json(raw):
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate JSON key")
+            value[key] = item
+        return value
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def _history_ticker(value):
+    return isinstance(value, str) and value.isascii() and value.isalnum() and value == value.upper()
+
+
+def _history_ledger():
+    """Keep malformed closed rows visible without treating them as valid receipts."""
+    ledger = STATE_PATH / "real_budget.sqlite"
+    if not ledger.is_file():
+        return [], "REAL ledger missing"
+    try:
+        _history_safe_path(ledger)
+        with closing(sqlite3.connect(ledger.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            raw_rows = db.execute("SELECT id, active, proof, closed FROM allocations").fetchall()
+    except (OSError, ValueError, sqlite3.Error) as error:
+        return [], f"REAL ledger unavailable: {type(error).__name__}"
+    rows = []
+    for owner_id, active, proof_raw, closed_raw in raw_rows:
+        row = {"id": owner_id, "active": active, "proof": None, "closed": None, "error": ""}
+        try:
+            proof = _history_json(proof_raw)
+            if (not isinstance(owner_id, str) or not owner_id or active not in (0, 1)
+                    or not isinstance(proof, dict) or proof.get("id") != owner_id
+                    or not _history_ticker(proof.get("ticker"))):
+                raise ValueError("invalid allocation proof")
+            row["proof"] = proof
+            row["closed"] = _history_json(closed_raw) if closed_raw else None
+            if row["closed"] is not None and (not isinstance(row["closed"], dict) or active == 1):
+                raise ValueError("invalid or contradictory closed receipt")
+        except (ValueError, TypeError):
+            row["error"] = "malformed allocation proof or closed receipt"
+        rows.append(row)
+    counts = {}
+    for row in rows:
+        counts[row["id"]] = counts.get(row["id"], 0) + 1
+    for row in rows:
+        if counts[row["id"]] != 1:
+            row["error"] = "ambiguous duplicate ledger allocation"
+    return rows, ""
+
+
+def _history_safe_path(path):
+    info = path.lstat()
+    if path.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise ValueError("archive symlink/reparse point")
+    return path
+
+
+def _history_archives():
+    """Discover references only; an archive alone cannot prove a closed allocation."""
+    root = PROJECT_PATH / "history"
+    archives, errors = {}, []
+    if not root.exists():
+        return archives, ["reconciliation archive directory missing"]
+    try:
+        _history_safe_path(root)
+        candidates = sorted(root.glob("recon_*"))
+    except (OSError, ValueError):
+        return archives, ["reconciliation archive directory unavailable"]
+    for archive in candidates:
+        try:
+            path = _history_safe_path(_history_safe_path(archive) / "manifest.json")
+            raw = path.read_bytes()
+            manifest = _history_json(raw)
+            owner, ticker = manifest.get("owner_id"), manifest.get("ticker")
+            if (manifest.get("schema") != "btw-reconciliation-archive-v1"
+                    or not isinstance(owner, str) or not owner
+                    or not _history_ticker(ticker)):
+                raise ValueError("unknown archive schema or identity")
+            archives.setdefault(owner, []).append((archive, ticker, hashlib.sha256(raw).hexdigest()))
+        except (OSError, ValueError, TypeError, AttributeError):
+            errors.append(f"unverified archive reference: {archive.name}")
+    return archives, errors
+
+
+def _history_money(value):
+    if value is None or isinstance(value, bool):
+        raise ValueError("missing monetary evidence")
+    result = Decimal(str(value))
+    if not result.is_finite():
+        raise ValueError("invalid monetary evidence")
+    return result
+
+
+def _history_verified_closed(row, archives):
+    """Use the proven reconciliation verifier, then bind immutable finance/owner evidence."""
+    proof, closed = row["proof"], row["closed"]
+    if row["error"] or not isinstance(proof, dict) or not isinstance(closed, dict):
+        raise ValueError(row["error"] or "closed ledger receipt missing")
+    ticker, owner = proof["ticker"], proof["id"]
+    meta = closed.get("reconciliation")
+    if not isinstance(meta, dict) or meta.get("ticker") != ticker or meta.get("owner_id") != owner:
+        raise ValueError("closed receipt has no supported verified archive/identity")
+    archive_raw = meta.get("archive_dir")
+    if not isinstance(archive_raw, str) or not archive_raw:
+        raise ValueError("archive path missing")
+    archive = Path(archive_raw)
+    root = PROJECT_PATH / "history"
+    if not archive.is_absolute() or archive.parent != root or not archive.name.startswith("recon_"):
+        raise ValueError("archive outside history root")
+    expected = meta.get("manifest_sha256")
+    matches = archives.get(owner, [])
+    if not any(path == archive and symbol == ticker and sha == expected for path, symbol, sha in matches):
+        raise ValueError("bound archive missing or SHA mismatch")
+    if any(symbol != ticker or sha != expected for _, symbol, sha in matches):
+        raise ValueError("conflicting archive references for allocation")
+    _history_safe_path(root)
+    _history_safe_path(archive)
+    manifest_path = _history_safe_path(archive / "manifest.json")
+    manifest = _history_json(manifest_path.read_bytes())
+    evidence = manifest.get("evidence")
+    if not isinstance(evidence, dict) or set(evidence) != {"config", "attempt", "state", "wallet", "alert", "ledger"}:
+        raise ValueError("archive evidence set invalid")
+    _history_safe_path(archive / "evidence")
+    paths = {}
+    for key, item in evidence.items():
+        rel = Path(item["file"])
+        if rel.is_absolute() or len(rel.parts) != 2 or rel.parts[0] != "evidence" or rel.name in (".", "..") or ":" in rel.name:
+            raise ValueError("archive evidence path invalid")
+        path = _history_safe_path(archive / rel)
+        if path in paths.values() or not path.is_file():
+            raise ValueError("archive evidence path duplicate or missing")
+        paths[key] = path
+    # Do not let the existing verifier recurse through an unexpected linked directory.
+    if set(archive.iterdir()) != {manifest_path, archive / "evidence"} or set((archive / "evidence").iterdir()) != set(paths.values()):
+        raise ValueError("archive contains unlisted entries")
+    ok, reason = _verify_reconciliation_receipt(ticker, proof, closed)
+    if not ok:
+        raise ValueError(reason)
+    source = manifest.get("source_binding")
+    if not isinstance(source, dict) or not source or "error" in source or source != meta.get("source_binding"):
+        raise ValueError("archive source binding missing/mismatch")
+    state, wallet = closed["state"], closed["wallet"]
+    attempt = _history_json(paths["attempt"].read_bytes())
+    alert = _history_json(paths["alert"].read_bytes())
+    funding, manual = state.get("live_funding", {}), state.get("manual_market", {})
+    attempt_id = attempt.get("attempt_id")
+    if (not isinstance(attempt_id, str) or not attempt_id or not isinstance(proof.get("account_key"), str)
+            or not proof["account_key"] or attempt.get("account_key") != proof["account_key"]
+            or attempt.get("owner_id") != owner or attempt.get("ticker") != ticker
+            or evidence["attempt"]["sha256"] != meta["accepted_attempt_sha256"]
+            or state.get("base_ticker") != ticker or funding.get("symbol") != ticker
+            or funding.get("allocation") != proof or manual.get("ticker") != ticker
+            or manual.get("owner_id") != owner or manual.get("attempt_id") != attempt_id
+            or alert.get("owner") != proof or alert.get("attempt", {}).get("attempt_id") != attempt_id
+            or alert.get("warning", {}).get("owner_id") != owner or alert.get("warning", {}).get("ticker") != ticker
+            or not _flat_positions(wallet, ticker)):
+        raise ValueError("archive owner/account/attempt/flat proof mismatch")
+    if wallet.get("live_funding_snapshot") != {"symbol": ticker, "snapshot_ms": funding.get("snapshot_ms")}:
+        raise ValueError("archive wallet funding binding mismatch")
+    with closing(sqlite3.connect(paths["ledger"].resolve().as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)) as db:
+        rows = db.execute("SELECT id, active, proof FROM allocations WHERE id=?", (owner,)).fetchall()
+    if len(rows) != 1 or rows[0][0:2] != (owner, 1) or _history_json(rows[0][2]) != proof:
+        raise ValueError("archive ledger allocation proof mismatch")
+    fresh = meta.get("fresh_snapshot")
+    if (not isinstance(fresh, dict) or fresh.get("account_binding") is not True or fresh.get("positions_flat") is not True
+            or type(fresh.get("ordinary_orders")) is not int or fresh["ordinary_orders"] != 0
+            or type(fresh.get("conditional_orders")) is not int or fresh["conditional_orders"] != 0):
+        raise ValueError("archived account/flat/orders proof unknown")
+    accounting = meta["accounting"]
+    opening = _history_money(accounting.get("opening_account_wallet"))
+    realized = _history_money(accounting.get("total_realized"))
+    fees = _history_money(accounting.get("total_fee"))
+    fund = _history_money(accounting.get("funding_total"))
+    transfers = _history_money(accounting.get("transfers_applied_total"))
+    actual = _history_money(accounting.get("actual_account_wallet"))
+    net = realized - fees + fund
+    expected_wallet = opening + net + transfers
+    if (fees < 0 or opening != _history_money(proof.get("account_wallet"))
+            or actual != _history_money(closed.get("account_wallet")) or actual != _history_money(fresh.get("account_wallet"))
+            or accounting.get("transfers_scope") != "transfers_at_or_after_opening_snapshot"
+            or transfers != _history_money(accounting.get("transfers_incident_total"))
+            or transfers != _history_money(accounting.get("transfers_total"))
+            or realized != _history_money(meta["history"].get("total_realized"))
+            or fees != _history_money(meta["history"].get("total_fee"))
+            or expected_wallet != _history_money(accounting.get("expected_account_wallet"))
+            or actual - expected_wallet != _history_money(accounting.get("delta"))
+            or abs(actual - expected_wallet) > Decimal("0.00000001")):
+        raise ValueError("archive net/accounting evidence mismatch")
+    opening_ms = proof.get("snapshot_ms")
+    # Allocation and initial funding snapshot share the opening stamp; funding boundary_ms advances independently.
+    if (type(opening_ms) is not int or opening_ms <= 0
+            or type(funding.get("snapshot_ms")) is not int or funding["snapshot_ms"] != opening_ms
+            or type(wallet["live_funding_snapshot"].get("snapshot_ms")) is not int
+            or wallet["live_funding_snapshot"]["snapshot_ms"] != opening_ms
+            or type(accounting.get("incident_boundary_ms")) is not int or accounting["incident_boundary_ms"] != opening_ms):
+        raise ValueError("opening snapshot/funding/incident timestamp mismatch")
+    closed_at, created_at = closed.get("closed_at"), manifest.get("created_at")
+    if type(closed_at) not in (int, float) or type(created_at) not in (int, float):
+        raise ValueError("closed receipt timestamp invalid")
+    opened_seconds = Decimal(opening_ms) / Decimal(1000)
+    archive_seconds, closed_seconds = _history_money(created_at), _history_money(closed_at)
+    if not opened_seconds <= archive_seconds <= closed_seconds:
+        raise ValueError("closed chronology contradicts opening snapshot")
+    # Older archive metadata may omit this capture time; do not synthesize it.
+    if "snapshot_time_ms" in fresh:
+        fresh_ms = fresh["snapshot_time_ms"]
+        if type(fresh_ms) is not int or fresh_ms < opening_ms or Decimal(fresh_ms) / Decimal(1000) > closed_seconds:
+            raise ValueError("fresh account snapshot outside closed chronology")
+    # The opening/closing account wallets include transfers; do not label them strategy TPV.
+    result = _history_row(ticker, owner, "closed", "immutable ledger receipt and archive verified")
+    result.update(date=datetime.fromtimestamp(closed_at, timezone.utc).isoformat(), closed_at=closed_at,
+                  pnl=float(net), net_exact=format(net, "f"), source_status="verified_ledger_archive",
+                  reconciliation_verified=True, archive_manifest_sha256=expected)
+    if not math.isfinite(result["pnl"]):
+        raise ValueError("net is not finite")
+    return result
+
+
+def _history_row(ticker, owner, classification, reason):
+    return {"ticker": ticker, "owner_id": owner, "allocation_id": owner, "date": None, "closed_at": None,
+            "tpv": None, "initial": None, "pnl": None, "pnl_pct": None, "net_exact": None,
+            "classification": classification, "classification_reason": reason,
+            "source_status": "unknown", "reconciliation_verified": False}
+
+
+def _history_current(ticker, owner, state, shadow, safe_rows):
+    if safe_rows is None:
+        return _history_row(ticker, owner, "unknown", "REAL ledger/active ownership unavailable")
+    funding = state.get("live_funding") if isinstance(state, dict) else None
+    allocation = funding.get("allocation") if isinstance(funding, dict) else None
+    if not isinstance(allocation, dict) or allocation.get("id") != owner:
+        return _history_row(ticker, owner, "unknown", "current owner snapshot missing or stale")
+    classification, reason = _classify_real(ticker, state, shadow, ledger_rows=safe_rows)
+    if classification != "active":
+        return _history_row(ticker, owner, "unknown", reason or "current owner unverified")
+    result = _history_row(ticker, owner, "active", reason)
+    try:
+        tpv = state.get("last_tpv", state.get("tpv"))
+        initial = state.get("initial_tpv", state.get("initial_capital"))
+        pnl = state.get("last_profit", tpv - initial if initial else None)
+        if any(type(x) not in (int, float) or not math.isfinite(x) for x in (tpv, initial, pnl)):
+            raise ValueError("invalid current PnL")
+        result.update(date=datetime.now().strftime("%Y-%m-%d"), tpv=round(tpv, 2), initial=round(initial, 2),
+                      pnl=round(pnl, 2), pnl_pct=round(pnl / initial * 100, 2) if initial > 0 else None,
+                      source_status="current_snapshot")
+    except (TypeError, ValueError, ArithmeticError):
+        return _history_row(ticker, owner, "unknown", "current monetary evidence unavailable")
+    return result
+
+
 def get_history_data() -> dict:
-    """Исторические данные: closed и missing-snapshot REAL сохраняются с классификацией."""
-    # Собираем текущие значения всех real ботов (union snapshots и active owners)
-    real_tickers = _real_tickers()
-    history = []
-
-    for t in real_tickers:
-        state = _read_json(STATE_PATH / f"real_state_{t}.json")
-        shadow = _read_json(STATE_PATH / f"shadow_state_{t}.json")
-        classification, reason = _classify_real(t, state, shadow)
-        if state:
-            tpv = state.get("last_tpv", state.get("tpv", 0))
-            initial = state.get("initial_tpv", state.get("initial_capital", 0))
-            pnl = state.get("last_profit", tpv - initial if initial else 0)
+    """Display closed owners by immutable allocation identity, not current ticker snapshots."""
+    rows, ledger_error = _history_ledger()
+    archives, archive_errors = _history_archives()
+    history, seen = [], set()
+    safe_rows = None if ledger_error or any(r["active"] != 0 and r["error"] for r in rows) else [r for r in rows if not r["error"]]
+    for row in rows:
+        owner = row["id"]
+        proof = row["proof"] or {}
+        ticker = proof.get("ticker") or next((item[1] for item in archives.get(owner, [])), None)
+        if owner in seen:
+            continue
+        seen.add(owner)
+        if row["error"] or row["active"] not in (0, 1):
+            result = _history_row(ticker, owner, "unknown", row["error"] or "invalid allocation status")
+        elif row["active"] == 0:
+            try:
+                result = _history_verified_closed(row, archives)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError, sqlite3.Error) as error:
+                result = _history_row(ticker, owner, "unknown", f"closed evidence unavailable: {error}")
         else:
-            tpv, initial, pnl = 0, 0, 0
-        history.append({
-            "ticker": t,
-            "date": datetime.now().strftime("%Y-%m-%d"),
-            "tpv": round(tpv, 2),
-            "initial": round(initial, 2),
-            "pnl": round(pnl, 2),
-            "pnl_pct": round(
-                (pnl / initial * 100) if initial > 0 else 0, 2
-            ),
-            "classification": classification,
-            "classification_reason": reason,
-            "reconciliation_verified": classification == "closed" and reason.startswith("reconciliation closed receipt"),
-        })
-
-    return {"history": history, "timestamp": datetime.now().isoformat()}
-
+            state = _read_json(STATE_PATH / f"real_state_{ticker}.json")
+            shadow = _read_json(STATE_PATH / f"shadow_state_{ticker}.json")
+            result = _history_current(ticker, owner, state, shadow, safe_rows)
+        history.append(result)
+    for owner, refs in archives.items():
+        if owner not in seen:
+            seen.add(owner)
+            history.append(_history_row(refs[0][1], owner, "unknown", "archive reference has no closed ledger receipt"))
+    for ticker in _find_state_files("real"):
+        state = _read_json(STATE_PATH / f"real_state_{ticker}.json")
+        funding = state.get("live_funding") if isinstance(state, dict) else None
+        allocation = funding.get("allocation") if isinstance(funding, dict) else None
+        owner = allocation.get("id") if isinstance(allocation, dict) else None
+        if not isinstance(owner, str) or not owner:
+            owner = None
+        if owner is not None and owner in seen:
+            continue
+        if owner is not None:
+            seen.add(owner)
+        history.append(_history_row(ticker, owner, "unknown", "snapshot has no matching verified allocation receipt"))
+    history.sort(key=lambda r: (r["closed_at"] is None, -(r["closed_at"] or 0), r["ticker"] or "", str(r["owner_id"] or "")))
+    errors = ([ledger_error] if ledger_error else []) + archive_errors
+    if any(r["error"] for r in rows):
+        errors.append("one or more ledger receipts malformed")
+    return {"history": history, "timestamp": datetime.now().isoformat(),
+            "history_source_status": "unknown" if errors or any(r["classification"] == "unknown" for r in history) else "available",
+            "history_source_errors": errors}
 
 # ─── Logs ─────────────────────────────────────────────────────
 
