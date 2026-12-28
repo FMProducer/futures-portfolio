@@ -95,7 +95,16 @@
   "toxic_blacklist": {},
   "toxic_blacklist_paper": {},
   "toxic_blacklist_real": {},
-  "tickers": [],
+  "tickers": [
+    "BANKUSDT",
+    "FRAXUSDT",
+    "HUSDT",
+    "ICNTUSDT",
+    "PIPPINUSDT",
+    "THEUSDT",
+    "TRUSTUSDT",
+    "VTHOUSDT"
+  ],
   "base_ticker": "",
   "probation_paper": {},
   "probation_real": {},
