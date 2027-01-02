@@ -9,10 +9,12 @@ import time
 import sqlite3
 from pathlib import Path
 from datetime import datetime
-from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from core.bank_pilot_roles import paper_child_environment, require_clean_startup_environment
+if __name__ == "__main__":
+    require_clean_startup_environment()
 
 
 def latest_return():
@@ -39,7 +41,6 @@ async def wait_for_selection(interval, seen=None):
         await asyncio.sleep(min(1, max(0, deadline - time.time())))
 
 # Загрузка окружения
-load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 logger = logging.getLogger("SupervisorService")
@@ -75,7 +76,7 @@ async def main():
             proc = await asyncio.create_subprocess_exec(
                 python_exe, script_path,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE, env={**paper_child_environment(), "PYTHONPATH": str(ROOT)}
             )
             
             # Мы можем читать вывод в реальном времени или дождаться окончания

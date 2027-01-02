@@ -8,13 +8,11 @@ import time
 import os
 import json
 import logging
-from dotenv import load_dotenv
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.direct_network import direct_connector
 
 # Загрузка переменных окружения
-load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 logger = logging.getLogger("Scanner")

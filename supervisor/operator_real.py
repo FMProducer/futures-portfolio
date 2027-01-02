@@ -13,6 +13,7 @@ import os
 import re
 import time
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 from filelock import FileLock, Timeout
 
@@ -131,11 +132,59 @@ async def _register_live_swarm(ticker):
     return await update_json(manager.CONFIG_PATH, updater)
 
 
-def _manual_connector(config):
-    return manager.BinanceConnector(
-        api_key=os.environ.get("BINANCE_API_KEY", config.get("api_key", "")),
-        secret_key=os.environ.get("BINANCE_SECRET_KEY", config.get("secret_key", "")),
-        testnet=config.get("testnet", True))
+def _manual_connector(config, expected_account_key=None):
+    return manual_market.dedicated_real_connector(config, "OPEN", expected_account_key)
+
+
+
+async def manual_paper_binding(ticker):
+    """Read-only matching PAPER session and PM2 row; no process start/restart."""
+    from core import paper_budget
+    if ticker != manual_market.MANUAL_TICKER:
+        raise ValueError("Foreign PAPER comparison ticker")
+    root = manager.BASE_PATH
+    state_path = manager.CORE_PATH / f"paper_state_{ticker}.json"
+    wallet_path = manager.CORE_PATH / f"paper_shadow_{ticker}.json"
+    def local():
+        state = json.loads(state_path.read_bytes())
+        wallet = json.loads(wallet_path.read_bytes())
+        history = paper_budget.ticker_history(root, ticker)
+        budget = paper_budget.read_budget(root)
+        session = history.get("active_session")
+        capital = budget["allocations"].get(ticker)
+        if (not session or str(state.get("started_at")) != session
+                or state.get("base_ticker") != ticker or wallet.get("base_ticker") != ticker
+                or any(state.get(f) for f in ("startup_blocked", "paper_close_complete",
+                                               "trailing_stop_triggered", "rebalance_inflight"))
+                or (state.get("funding_halt") or {}).get("active")
+                or not isinstance(wallet.get("positions"), dict)
+                or set(wallet["positions"]) != {ticker+"_LONG", ticker+"_SHORT"}
+                or isinstance(capital, bool) or not isinstance(capital, (int,float))
+                or capital <= 0):
+            raise ValueError("Matching PAPER state/session/capital unconfirmed")
+        return {"ticker":ticker, "session":session, "capital":str(capital)}
+    def row(processes):
+        if not isinstance(processes, list):
+            raise ValueError("PAPER process roster unknown")
+        found = [x for x in processes if isinstance(x,dict)
+                 and x.get("name") == "paper-" + ticker[:-4].lower()]
+        if len(found) != 1:
+            raise ValueError("Matching PAPER process missing or ambiguous")
+        item=found[0]; env=item.get("pm2_env")
+        args=env.get("args") if isinstance(env,dict) else None
+        if (not isinstance(args,list) or "--paper" not in args or "--real" in args
+                or [args[i+1] for i,x in enumerate(args[:-1]) if x=="--ticker"] != [ticker]
+                or env.get("status") != "online"
+                or type(item.get("pid")) is not int or item["pid"] <= 0
+                or type(item.get("pm_id")) is not int
+                or type(env.get("pm_uptime")) is not int or env["pm_uptime"] <= 0):
+            raise ValueError("Matching PAPER PM2 row identity unconfirmed")
+        return {"pid":item["pid"],"pm_id":item["pm_id"],"pm_uptime":env["pm_uptime"],
+                "args":args}
+    before=local(); first=row(await manager.get_pm2_processes())
+    if before != local() or first != row(await manager.get_pm2_processes()):
+        raise ValueError("Matching PAPER session/process changed during observation")
+    return {**before,**first}
 
 
 async def _manual_process_preflight(ticker, owner=None):
@@ -172,7 +221,7 @@ async def _manual_process_preflight(ticker, owner=None):
     return real_names
 
 
-async def _launch_manual_market(ticker, config):
+async def _launch_manual_market(ticker, config, approval):
     manual_market.validate_manual_config(ticker, config)
     lock_path = manager.CORE_PATH / "manual_market_operator.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -182,12 +231,14 @@ async def _launch_manual_market(ticker, config):
     except Timeout as error:
         raise ValueError("Manual practical MARKET launch already in progress; repeat refused") from error
     try:
-        return await _launch_manual_market_locked(ticker, config)
+        paper_binding = await manual_paper_binding(ticker)
+        manual_market._approval_check(approval, manager.BASE_PATH, manager.CONFIG_PATH, ticker, paper_binding)
+        return await _launch_manual_market_locked(ticker, config, approval)
     finally:
         lock.release()
 
 
-async def _launch_manual_market_locked(ticker, config):
+async def _launch_manual_market_locked(ticker, config, approval):
     marker = manager.read_real_stop_marker(manager.CORE_PATH, ticker)
     if marker is not None:
         raise ValueError(
@@ -197,59 +248,23 @@ async def _launch_manual_market_locked(ticker, config):
     attempt = (manual_market.read_attempt(manager.BASE_PATH, ticker)
                if manual_market.attempt_path(manager.BASE_PATH, ticker).exists() else None)
     if owner is not None:
-        if owner.get("ticker") != ticker:
-            raise ValueError(f"REAL launch refused: active owner already exists: {owner.get('ticker')}")
-        connector = _manual_connector(config)
-        if not isinstance(attempt, dict):
-            await manual_market.recover_missing_attempt(
-                manager.BASE_PATH, manager.CONFIG_PATH, config, ticker, connector, owner)
-            raise ValueError(
-                "Manual practical MARKET owner/attempt incomplete; durable reconciliation required")
-        manual_market.verify_attempt_binding(
-            manager.BASE_PATH, manager.CONFIG_PATH, ticker, connector, owner, attempt)
-        state_status = None
-        try:
-            state_doc = json.loads(
-                (manager.CORE_PATH / f"real_state_{ticker}.json").read_text(encoding="utf-8"))
-            if isinstance(state_doc, dict) and isinstance(state_doc.get("manual_market"), dict):
-                state_status = state_doc["manual_market"].get("status")
-        except (OSError, ValueError):
-            state_status = None
-        if attempt.get("status") != "complete" or state_status != "complete":
-            await manual_market.recover_incomplete_attempt(
-                manager.BASE_PATH, manager.CONFIG_PATH, config, ticker, connector, owner, attempt)
-            raise ValueError(
-                "Manual practical MARKET attempt requires reconciliation; repeat refused")
-        await _manual_process_preflight(ticker, owner)
-        state, wallet = _receipt_snapshot_check(ticker, owner)
-        if state.get("startup_blocked") or state.get("status") in (
-                "portfolio_default", "modeled_liquidation", "reconciliation_required"):
-            raise ValueError("Manual practical MARKET state requires reconciliation; repeat refused")
-        confirmation = await manager.confirm_real_owner(ticker, owner, config=config)
-        latest = await manager.safe_load_json(manager.CONFIG_PATH, {})
-        if ticker not in (latest.get("live_swarm") or []):
-            raise ValueError("Manual practical MARKET registration missing; config binding mismatch")
-        return {"status": "active", "already_active": True, "ticker": ticker,
-                "owner_id": owner["id"], "live_swarm": latest.get("live_swarm", []),
-                "initial_tpv": state["initial_tpv"], "balance": wallet["balance"],
-                "confirmation": confirmation,
-                "manual_market": {"attempt_id": attempt["attempt_id"],
-                                  "version": attempt["version"],
-                                  "status": attempt["status"],
-                                  "raw_cash": attempt.get("raw_cash")}}
+        raise ValueError("Existing REAL owner, including unknown owner, requires separate reconciliation; no repeat")
     if attempt is not None:
         raise ValueError(
             f"Manual practical MARKET attempt exists without active owner "
             f"({attempt.get('status') or 'unknown'}); reconciliation required")
+    if manual_market.approval_claim_path(manager.BASE_PATH).exists():
+        raise ValueError("Manual approval already consumed; no repeat")
     await _manual_process_preflight(ticker, None)
-    connector = _manual_connector(config)
+    connector = _manual_connector(config, approval["document"]["account_key"])
 
     async def register_owner():
         return await _register_live_swarm(ticker)
 
     opened = await manual_market.open_pair(
         connector, manager.BASE_PATH, manager.CONFIG_PATH, ticker, config,
-        register_owner=register_owner)
+        register_owner=register_owner, approval=approval,
+        observe_paper=lambda:manual_paper_binding(ticker))
     owner = opened["owner"]
     completed_attempt = opened["attempt"]
     try:
@@ -260,14 +275,17 @@ async def _launch_manual_market_locked(ticker, config):
             ticker, is_paper=False, config=latest,
             manual_admission={"attempt_id": completed_attempt["attempt_id"],
                               "owner_id": owner["id"]})
+        proof, deadline = await manager.wait_manual_worker_ack(ticker,owner,completed_attempt,latest)
+        state, wallet = _receipt_snapshot_check(ticker, owner)
+        manager.persist_manual_worker_ack(ticker,proof,deadline)
+        confirmation = dict(proof["confirmation"], worker_ready=proof["worker_ready"],
+                            worker_ack={"pid":proof["lineage"]["worker"]["pid"],
+                                        "receipt_hashes":proof["receipt_hashes"]})
     except Exception as error:
-        await manual_market.mark_worker_start_failure(
-            manager.BASE_PATH, manager.CONFIG_PATH, config, ticker, owner,
-            completed_attempt, opened["state"], opened["wallet"], str(error))
-        raise ValueError(
-            f"Manual practical MARKET worker start failed; owner/fills retained: {error}") from error
-    state, wallet = _receipt_snapshot_check(ticker, owner)
-    confirmation = await manager.confirm_real_owner(ticker, owner, config=latest)
+        # PM2/child may already have crossed the process boundary and advanced snapshots.
+        # Never rewrite them with opened[] or attempt a retry/compensating action.
+        manager.persist_manual_worker_unknown(ticker,owner,completed_attempt,error)
+        raise ValueError("Manual worker ACK unknown; owner/fills retained; manual reconciliation required; no retry") from error
     return {"status": "active", "already_active": False, "ticker": ticker,
             "owner_id": owner["id"], "live_swarm": latest.get("live_swarm", []),
             "initial_tpv": state["initial_tpv"], "balance": wallet["balance"],
@@ -280,49 +298,15 @@ async def _launch_manual_market_locked(ticker, config):
                               "plan": opened["plan"]}}
 
 
-async def launch(ticker):
+async def launch(ticker, approval=None):
     config = await manager.safe_load_json(manager.CONFIG_PATH, {})
     if not isinstance(config, dict) or not config:
         raise ValueError("Operator REAL launch requires existing config")
     validate_ticker(ticker, config)
-    if ticker == manual_market.MANUAL_TICKER:
-        return await _launch_manual_market(ticker, config)
-    guard_connector = manager.BinanceConnector(
-        api_key=os.environ.get("BINANCE_API_KEY", config.get("api_key", "")),
-        secret_key=os.environ.get("BINANCE_SECRET_KEY", config.get("secret_key", "")),
-        testnet=config.get("testnet", True))
-    manager.require_bounded_real_execution(guard_connector, ticker, config)
-    owner = real_allocation.active_owner(manager.BASE_PATH)
-    if owner is not None:
-        if owner.get("ticker") != ticker:
-            raise ValueError(f"REAL launch refused: active owner already exists: {owner.get('ticker')}")
-        marker = manager.read_real_stop_marker(manager.CORE_PATH, ticker)
-        if marker is not None:
-            raise ValueError(
-                f"REAL launch refused: stop registration blocks restart: {ticker} "
-                f"({marker.get('status', 'unknown')})")
-        try:
-            confirmation = await manager.confirm_real_owner(ticker, owner, config=config)
-        except ValueError as error:
-            raise ValueError(
-                f"REAL launch refused: active owner already exists: {ticker}; {error}") from error
-        latest = await _register_live_swarm(ticker)
-        state, wallet = _receipt_snapshot_check(ticker, owner)
-        return {"status": "active", "already_active": True, "ticker": ticker,
-                "owner_id": owner["id"], "live_swarm": latest.get("live_swarm", []),
-                "initial_tpv": state["initial_tpv"], "balance": wallet["balance"],
-                "confirmation": confirmation}
-    await manager.start_bot(ticker, is_paper=False, config=config)
-    owner = real_allocation.active_owner(manager.BASE_PATH)
-    if not owner or owner.get("ticker") != ticker:
-        raise ValueError("REAL launch did not register an active owner receipt")
-    state, wallet = _receipt_snapshot_check(ticker, owner)
-    confirmation = await manager.confirm_real_owner(ticker, owner, config=config)
-    latest = await _register_live_swarm(ticker)
-    return {"status": "active", "already_active": False, "ticker": ticker,
-            "owner_id": owner["id"], "live_swarm": latest.get("live_swarm", []),
-            "initial_tpv": state["initial_tpv"], "balance": wallet["balance"],
-            "confirmation": confirmation}
+    if ticker != manual_market.MANUAL_TICKER:
+        raise ValueError("Only one explicit manual TRUST pilot is permitted; automatic/foreign REAL refused")
+    return await _launch_manual_market(ticker, config, approval)
+
 
 
 def _require_wallet_flat(wallet, ticker):
@@ -456,6 +440,8 @@ async def _finalize_stop_bookkeeping(ticker, owner_id, *, expected_proof, expect
         if not isinstance(registered, (list, set, tuple)):
             raise ValueError("REAL stop unknown: invalid live_swarm registration")
         latest["live_swarm"] = sorted(set(registered) - {ticker})
+        if ticker == manual_market.MANUAL_TICKER:
+            latest["real_stop_blacklist"] = sorted(set(latest.get("real_stop_blacklist", [])) | {ticker})
         return copy.deepcopy(latest)
 
     after = await update_json(manager.CONFIG_PATH, updater)
@@ -473,8 +459,8 @@ async def _finalize_stop_bookkeeping(ticker, owner_id, *, expected_proof, expect
 
 async def stop(ticker, expected_owner_id=None):
     _validate_explicit_ticker(ticker)
-    if expected_owner_id is not None and not isinstance(expected_owner_id, str):
-        raise ValueError("REAL stop expected owner id must be a string")
+    if not isinstance(expected_owner_id, str) or not expected_owner_id:
+        raise ValueError("REAL stop requires exact expected owner id")
     existing = manager.read_real_stop_marker(manager.CORE_PATH, ticker)
     if existing is not None:
         marker_owner_id = existing.get("owner_id")
@@ -516,10 +502,7 @@ async def stop(ticker, expected_owner_id=None):
     config = await manager.safe_load_json(manager.CONFIG_PATH, {})
     if not isinstance(config, dict) or not config:
         raise ValueError("Operator REAL stop requires existing config")
-    connector = manager.BinanceConnector(
-        api_key=os.environ.get("BINANCE_API_KEY", config.get("api_key", "")),
-        secret_key=os.environ.get("BINANCE_SECRET_KEY", config.get("secret_key", "")),
-        testnet=config.get("testnet", True))
+    connector = manual_market.dedicated_real_connector(config, "STOP", owner["account_key"])
     # All binding checks happen before marker/delete/close/order effects.
     binding = await manager.bind_real_stop_target(
         ticker, expected_owner_id=owner_id, connector=connector, config=config)
@@ -584,6 +567,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Explicit operator REAL lifecycle (offline candidate)")
     parser.add_argument("action", choices=("launch", "stop"))
     parser.add_argument("--ticker", required=True, help="Explicit USDT ticker")
+    parser.add_argument("--manual-approval", default=None, help="Explicit one-use owner approval envelope (launch only)")
     parser.add_argument("--expected-owner-id", default=None,
                         help="Optional expected active owner receipt id for stop")
     args = parser.parse_args(argv)
@@ -591,8 +575,13 @@ def main(argv=None):
         if args.action == "launch":
             if args.expected_owner_id is not None:
                 raise ValueError("expected-owner-id is only valid for stop")
-            result = asyncio.run(launch(args.ticker))
+            if not args.manual_approval:
+                raise ValueError("Explicit --manual-approval is required for launch")
+            approval = json.loads(Path(args.manual_approval).read_bytes())
+            result = asyncio.run(launch(args.ticker, approval=approval))
         else:
+            if args.manual_approval is not None:
+                raise ValueError("manual-approval is launch-only; existing protective stop is independent")
             result = asyncio.run(stop(args.ticker, expected_owner_id=args.expected_owner_id))
     except Exception as error:
         print(json.dumps({"status": "refused", "action": args.action,

@@ -5,16 +5,14 @@ from aiohttp_socks import ProxyConnector
 import json
 import logging
 import time
-from dotenv import load_dotenv
-
-load_dotenv()
 
 logger = logging.getLogger("Notifier")
 
 class TelegramNotifier:
-    def __init__(self):
-        self.token = os.environ.get("TELEGRAM_BOT_TOKEN")
-        self.chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    def __init__(self, *, queue_only=False):
+        self.queue_only=queue_only
+        self.token = None if queue_only else os.environ.get("TELEGRAM_BOT_TOKEN")
+        self.chat_id = None if queue_only else os.environ.get("TELEGRAM_CHAT_ID")
         self.api_base = os.environ.get("TELEGRAM_API_BASE", "https://api.telegram.org")
         
         # Загружаем настройки из config.json
@@ -24,7 +22,7 @@ class TelegramNotifier:
         
         # Очередь сообщений для предотвращения 429
         # Используем значение из конфига или True по умолчанию
-        self.use_queue = self.config.get("telegram_use_queue", True)
+        self.use_queue = queue_only or self.config.get("telegram_use_queue", True)
         self.queue_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signals", "telegram_queue")
         
         if self.use_queue:
@@ -56,7 +54,7 @@ class TelegramNotifier:
 
     def _is_enabled(self) -> bool:
         """Проверка включен ли Telegram в .env и config.json"""
-        env_ok = all([self.token, self.chat_id])
+        env_ok = self.queue_only or all([self.token, self.chat_id])
         if not env_ok: return False
         return self.config.get("telegram_enabled", True)
 
@@ -78,7 +76,7 @@ class TelegramNotifier:
         if not self.enabled:
             return False
 
-        if self.use_queue and not force_direct:
+        if self.use_queue and (self.queue_only or not force_direct):
             return await self._queue_message({"type": "text", "text": text})
 
         url = f"{self.api_base}/bot{self.token}/sendMessage"
@@ -127,7 +125,7 @@ class TelegramNotifier:
         if not self.enabled or not os.path.exists(photo_path):
             return False
 
-        if self.use_queue and not force_direct:
+        if self.use_queue and (self.queue_only or not force_direct):
             return await self._queue_message({"type": "photo", "path": photo_path, "caption": caption})
 
         url = f"{self.api_base}/bot{self.token}/sendPhoto"

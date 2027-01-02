@@ -1,4 +1,4 @@
-"""Owner-approved practical MANUAL MARKET entry contract for BTWUSDT (isolated stand).
+"""Owner-approved practical MANUAL MARKET entry contract for TRUSTUSDT (isolated stand).
 
 This module is reachable only through the explicit operator path. It keeps the
 legacy fail-closed REAL boundary unchanged for automatic and direct workers.
@@ -23,8 +23,8 @@ from core.funding import json_decimal
 
 logger = logging.getLogger(__name__)
 
-MANUAL_TICKER = "BTWUSDT"
-VERSION = "btw-practical-market-v1"
+MANUAL_TICKER = "TRUSTUSDT"
+VERSION = "trust-practical-market-v1"
 BOOK_MAX_AGE_SEC = 5.0
 ADVERSE_MOVE = Decimal("0.01")
 MIN_FEE_RATE = Decimal("0.001")
@@ -39,6 +39,238 @@ class ManualMarketError(ValueError):
 
 class ManualMarketBlocked(ManualMarketError):
     pass
+
+
+
+# No actual enrollment is made here. These code-only seams must be enrolled
+# independently under owner control, never from config, env, CLI or envelope.
+def manual_execution_scope():
+    return "OWNER_MANUAL_REAL"
+
+def enrolled_owner_public_key(scope):
+    raise ManualMarketError("Owner signing key not enrolled; REAL refused")
+
+def enrolled_dedicated_real_connector(scope, role):
+    raise ManualMarketError("Dedicated REAL provider not enrolled; REAL refused")
+
+def _scope_venue():
+    scope = manual_execution_scope()
+    if scope == "OWNER_MANUAL_REAL":
+        return scope, "BINANCE_USDT_M"
+    if scope == "SIMULATED_ONLY":
+        return scope, "SIMULATED_USDT_M"
+    raise ManualMarketError("Unknown manual execution route")
+
+def dedicated_real_connector(config, role, expected_account_key=None):
+    """Construct only; enrolled provider may not perform I/O in this factory."""
+    if role not in ("OPEN", "MANAGER", "WORKER", "STOP", "STOP_CHILD"):
+        raise ManualMarketError("Unknown dedicated REAL role")
+    scope, _ = _scope_venue()
+    connector = enrolled_dedicated_real_connector(scope, role)
+    if getattr(connector, "testnet", None) is not False or config.get("testnet", True) is not False:
+        raise ManualMarketError("Dedicated REAL venue mismatch")
+    key = real_allocation.account_key(connector)
+    if expected_account_key is not None and key != expected_account_key:
+        raise ManualMarketError("Dedicated REAL account binding mismatch")
+    return connector
+
+def verify_owner_manual_approval(envelope):
+    """Only trusted, independently enrolled Ed25519 public key; no embedded key."""
+    from Crypto.Signature import eddsa
+    doc = envelope["document"]
+    scope, venue = _scope_venue()
+    if doc.get("execution_scope") != scope or doc.get("venue") != venue:
+        raise ManualMarketError("Owner approval execution route mismatch")
+    key = enrolled_owner_public_key(scope)
+    if not isinstance(key, bytes) or len(key) != 32:
+        raise ManualMarketError("Owner signing key invalid")
+    if doc.get("owner_principal") != hashlib.sha256(key).hexdigest():
+        raise ManualMarketError("Owner principal mismatch")
+    sig = envelope.get("signature")
+    if not isinstance(sig, str) or len(sig) != 128:
+        raise ManualMarketError("Invalid owner signature")
+    try:
+        payload = json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        eddsa.new(eddsa.import_public_key(key), "rfc8032").verify(payload, bytes.fromhex(sig))
+    except (ValueError, TypeError) as error:
+        raise ManualMarketError("Invalid owner signature") from error
+    return True
+
+
+_APPROVAL_SOURCES = (
+    "core/manual_market.py", "supervisor/operator_real.py", "supervisor/swarm_manager.py",
+    "core/executor.py", "core/real_allocation.py", "core/connector.py", "core/main.py",
+    "core/calculator.py", "core/bank_pilot_roles.py", "core/notifier.py", "core/pm2_status.py",
+    "core/live_close.py", "scanner/rank_tickers.py", "supervisor/supervisor_service.py",
+)
+
+
+def approval_source_pins():
+    root = Path(__file__).resolve().parents[1]
+    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+            for name in _APPROVAL_SOURCES}
+
+
+def approval_claim_path(root):
+    return Path(root) / "core" / "manual_market_approval_TRUSTUSDT.json"
+
+
+def _approval_check(envelope, root, config_path, ticker, paper_binding,
+                    account_key=None, *, registered=False):
+    if not isinstance(envelope, dict) or set(envelope) != {"document", "signature"}:
+        raise ManualMarketError("Explicit owner approval envelope required")
+    doc = envelope["document"]
+    fields = {"scope", "execution_scope", "decision_id", "root", "ticker", "account_key",
+              "owner_principal", "venue",
+              "config_sha256", "source_sha256", "paper_binding", "issued_ms", "expires_ms"}
+    if (type(doc) is not dict or set(doc) != fields
+            or doc["scope"] != "TRUST_MANUAL_ONE_USE"
+            or (doc["execution_scope"], doc["venue"]) != _scope_venue()
+            or Path(config_path).resolve() != Path(root).resolve() / "config.json"
+            or type(doc["decision_id"]) is not str or not doc["decision_id"]
+            or doc["root"] != str(Path(root).resolve())):
+        raise ManualMarketError("Owner approval scope/refused")
+    if ticker != MANUAL_TICKER or doc["ticker"] != ticker:
+        raise ManualMarketError("Foreign manual pilot ticker refused")
+    now = time.time_ns() // 1_000_000
+    if (type(doc["issued_ms"]) is not int or type(doc["expires_ms"]) is not int
+            or not doc["issued_ms"] <= now < doc["expires_ms"] <= doc["issued_ms"] + 120000):
+        raise ManualMarketError("Owner approval expired or invalid")
+    if (type(doc["account_key"]) is not str or len(doc["account_key"]) != 64
+            or (account_key is not None and doc["account_key"] != account_key)
+            or doc["source_sha256"] != approval_source_pins()
+            or doc["paper_binding"] != paper_binding):
+        raise ManualMarketError("Owner approval source/account/PAPER binding mismatch")
+    if not registered and doc["config_sha256"] != config_digest(config_path):
+        raise ManualMarketError("Owner approval config binding mismatch")
+    if registered and config_digests(config_path)["config"].get("live_swarm") != [ticker]:
+        raise ManualMarketError("Owner approval REAL registration mismatch")
+    if verify_owner_manual_approval(envelope) is not True:
+        raise ManualMarketError("Owner approval not independently verified")
+    return doc
+
+
+def _durable_claim(root, envelope):
+    import os
+    path = approval_claim_path(root)
+    raw = json.dumps(envelope, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    try:
+        with path.open("xb") as file:
+            file.write(raw)
+            file.flush()
+            os.fsync(file.fileno())
+    except FileExistsError as error:
+        raise ManualMarketError("Manual approval already consumed; no repeat") from error
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _verify_claim(root, approval_sha):
+    path = approval_claim_path(root)
+    raw = path.read_bytes()
+    if type(approval_sha) is not str or hashlib.sha256(raw).hexdigest() != approval_sha:
+        raise ManualMarketError("Durable owner approval claim mismatch")
+    return json.loads(raw)
+
+
+def _exclusive_json(path, record, refused):
+    import os
+    raw = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    try:
+        with path.open("xb") as file:
+            file.write(raw)
+            file.flush()
+            os.fsync(file.fileno())
+    except FileExistsError as error:
+        raise ManualMarketError(refused) from error
+    return hashlib.sha256(raw).hexdigest()
+
+def worker_start_path(root):
+    return Path(root) / "core" / "manual_market_worker_start_TRUSTUSDT.json"
+
+def worker_consume_path(root):
+    return Path(root) / "core" / "manual_market_worker_consume_TRUSTUSDT.json"
+
+def worker_ready_path(root):
+    return Path(root) / "core" / "manual_market_worker_ready_TRUSTUSDT.json"
+
+def _worker_binding(root, config_path, ticker, connector, attempt, envelope, paper_binding):
+    doc = _approval_check(envelope, root, config_path, ticker, paper_binding,
+                          real_allocation.account_key(connector), registered=True)
+    return {"root": str(Path(root).resolve()), "ticker": ticker, "owner_id": attempt["owner_id"],
+            "attempt_id": attempt["attempt_id"], "approval_sha256": attempt["approval_sha256"],
+            "account_key": attempt["account_key"], "owner_principal": doc["owner_principal"],
+            "venue": doc["venue"], "execution_scope": doc["execution_scope"],
+            "source_sha256": approval_source_pins(), "config_sha256": config_digest(config_path),
+            "paper_binding": paper_binding, "expires_ms": doc["expires_ms"]}
+
+def claim_manual_worker_start(root, config_path, ticker, connector, manual_admission, paper_binding):
+    import secrets
+    attempt = verify_worker_admission(root, config_path, ticker, connector, manual_admission)
+    envelope = _verify_claim(root, attempt.get("approval_sha256"))
+    binding = _worker_binding(root, config_path, ticker, connector, attempt, envelope, paper_binding)
+    token = secrets.token_hex(32)
+    rec = {**binding, "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
+           "started_ms": time.time_ns() // 1_000_000}
+    _exclusive_json(worker_start_path(root), rec, "Manual worker start already consumed; no automatic recovery")
+    return token
+
+async def consume_manual_worker_start(root, config_path, ticker, connector, token, observe_paper):
+    """Called by actual worker CLI before connection verification or strategy effects."""
+    import os,re
+    root = Path(root)
+    if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token):
+        raise ManualMarketError("Manual worker launch token required")
+    if worker_consume_path(root).exists() or worker_ready_path(root).exists():
+        raise ManualMarketError("Manual worker already consumed; reconciliation required")
+    rec_raw = worker_start_path(root).read_bytes()
+    rec = json.loads(rec_raw)
+    if rec.get("token_sha256") != hashlib.sha256(token.encode("ascii")).hexdigest():
+        raise ManualMarketError("Manual worker launch token mismatch")
+    attempt = verify_worker_admission(root, config_path, ticker, connector,
+        {"owner_id": rec.get("owner_id"), "attempt_id": rec.get("attempt_id")})
+    envelope = _verify_claim(root, attempt["approval_sha256"])
+    if not callable(observe_paper):
+        raise ManualMarketError("Exact PAPER binding observation required")
+    binding = _worker_binding(root, config_path, ticker, connector, attempt, envelope,
+                              await observe_paper())
+    if (set(rec) != set(binding) | {"token_sha256", "started_ms"}
+            or any(rec[k] != v for k,v in binding.items())
+            or type(rec["started_ms"]) is not int
+            or not rec["started_ms"] <= time.time_ns() // 1_000_000 < rec["expires_ms"]
+            or worker_start_path(root).read_bytes() != rec_raw):
+        raise ManualMarketError("Manual worker launch binding mismatch/expired")
+    consumed = {**rec, "start_sha256": hashlib.sha256(rec_raw).hexdigest(),
+                "pid": os.getpid(), "consumed_ms": time.time_ns() // 1_000_000}
+    digest = _exclusive_json(worker_consume_path(root), consumed,
+                             "Manual worker already consumed; reconciliation required")
+    return digest
+
+def acknowledge_manual_worker(root, consume_sha):
+    import os
+    raw = worker_consume_path(root).read_bytes()
+    rec = json.loads(raw)
+    if hashlib.sha256(raw).hexdigest() != consume_sha or rec.get("pid") != os.getpid():
+        raise ManualMarketError("Manual worker receipt owner mismatch")
+    _exclusive_json(worker_ready_path(root),
+        {"consume_sha256": consume_sha, "pid": rec["pid"], "owner_id": rec["owner_id"],
+         "account_key": rec["account_key"], "ready_ms": time.time_ns() // 1_000_000},
+        "Manual worker READY already recorded")
+    return rec
+
+def verify_manual_worker_ready(root, owner):
+    start_raw = worker_start_path(root).read_bytes()
+    consume_raw = worker_consume_path(root).read_bytes()
+    ready = json.loads(worker_ready_path(root).read_bytes())
+    rec = json.loads(consume_raw)
+    issued = json.loads(start_raw)
+    if (any(rec.get(k) != v for k,v in issued.items())
+            or rec.get("start_sha256") != hashlib.sha256(start_raw).hexdigest()
+            or ready.get("consume_sha256") != hashlib.sha256(consume_raw).hexdigest()
+            or ready.get("owner_id") != rec.get("owner_id") or rec.get("owner_id") != owner["id"]
+            or ready.get("account_key") != rec.get("account_key") or rec.get("account_key") != owner["account_key"]
+            or ready.get("pid") != rec.get("pid") or type(rec.get("pid")) is not int or rec["pid"] <= 0):
+        raise ManualMarketError("Manual worker READY binding mismatch")
+    return ready
 
 
 def _dec(value, label):
@@ -110,7 +342,7 @@ def registration_protected_digest(binding, ticker):
     live = config.get("live_swarm", [])
     if not isinstance(live, list) or (live and live != [ticker]):
         raise ManualMarketError(
-            "Manual preflight live_swarm is not eligible for sole-BTW registration")
+            "Manual preflight live_swarm is not eligible for sole-TRUST registration")
     expected = deepcopy(config)
     expected["live_swarm"] = [ticker]
     protected = {key: value for key, value in expected.items() if key != "tickers"}
@@ -148,7 +380,7 @@ def _save_attempt(root, attempt):
 
 def validate_manual_config(ticker, config):
     if ticker != MANUAL_TICKER:
-        raise ManualMarketError("Manual practical MARKET is authorized for BTWUSDT only")
+        raise ManualMarketError("Manual practical MARKET is authorized for TRUSTUSDT only")
     if not isinstance(config, dict) or not config:
         raise ManualMarketError("Manual practical MARKET requires existing config")
     if config.get("max_bots", 0) - config.get("paper_mode_bots", 0) != 1:
@@ -156,6 +388,8 @@ def validate_manual_config(ticker, config):
     if (config.get("use_real_whitelist") is not True
             or ticker not in (config.get("real_whitelist") or [])):
         raise ManualMarketError("Manual practical MARKET ticker is not in real_whitelist")
+    if ticker not in validate_paper_tickers(config) or config.get("live_swarm", []) not in ([], [ticker]):
+        raise ManualMarketError("Manual pilot requires matching PAPER ticker and sole REAL registration")
     portfolio = (config.get("portfolios") or [None])[0]
     if not isinstance(portfolio, dict):
         raise ManualMarketError("Manual practical MARKET requires one portfolio")
@@ -163,6 +397,9 @@ def validate_manual_config(ticker, config):
         raise ManualMarketError("Manual practical MARKET is MARKET-only; limit_order_enabled must be false")
     capital = _dec(portfolio.get("initial_capital"), "initial_capital")
     reserve = _dec(portfolio.get("cash_reserve_usdt", 0), "cash_reserve_usdt")
+    if (_dec(portfolio.get("paper_initial_capital"), "paper_initial_capital") != capital
+            or _dec(portfolio.get("paper_account_free_margin"), "paper_account_free_margin") != reserve):
+        raise ManualMarketError("PAPER/REAL starting amounts differ")
     if capital <= 0 or reserve < 0:
         raise ManualMarketError("Manual practical MARKET requires positive capital and nonnegative reserve")
     targets = portfolio.get("targets")
@@ -876,7 +1113,7 @@ def recheck_second_leg(params, rules, book_view, taker_rate, first_leg_facts,
 
 def verify_attempt_binding(root, config_path, ticker, connector, owner, attempt):
     if ticker != MANUAL_TICKER:
-        raise ManualMarketError("Manual practical MARKET is authorized for BTWUSDT only")
+        raise ManualMarketError("Manual practical MARKET is authorized for TRUSTUSDT only")
     if not isinstance(attempt, dict) or not attempt.get("attempt_id"):
         raise ManualMarketError("Manual attempt binding missing")
     if attempt.get("ticker") != ticker:
@@ -915,6 +1152,9 @@ def verify_attempt_binding(root, config_path, ticker, connector, owner, attempt)
     record = state.get("manual_market") if isinstance(state, dict) else None
     if not isinstance(record, dict):
         raise ManualMarketError("Manual attempt durable state binding missing")
+    _verify_claim(root, attempt.get("approval_sha256"))
+    if record.get("approval_sha256") != attempt.get("approval_sha256"):
+        raise ManualMarketError("Manual attempt approval/state binding mismatch")
     if record.get("attempt_id") != attempt.get("attempt_id"):
         raise ManualMarketError("Manual attempt id binding mismatch")
     if record.get("version") != attempt.get("version"):
@@ -938,14 +1178,15 @@ def verify_attempt_binding(root, config_path, ticker, connector, owner, attempt)
 
 def verify_worker_admission(root, config_path, ticker, connector, manual_admission):
     if ticker != MANUAL_TICKER or not isinstance(manual_admission, dict):
-        raise ManualMarketError("Manual worker admission requires explicit BTWUSDT attempt proof")
+        raise ManualMarketError("Manual worker admission requires explicit TRUSTUSDT attempt proof")
     attempt = read_attempt(root, ticker)
     if not isinstance(attempt, dict):
         raise ManualMarketError("Manual worker admission requires a durable attempt receipt")
     if attempt.get("status") != "complete":
         raise ManualMarketError(
             f"Manual worker admission refused: attempt status is {attempt.get('status') or 'unknown'}")
-    if attempt.get("attempt_id") != manual_admission.get("attempt_id"):
+    if (attempt.get("attempt_id") != manual_admission.get("attempt_id")
+            or attempt.get("owner_id") != manual_admission.get("owner_id")):
         raise ManualMarketError("Manual worker admission attempt id mismatch")
     owner = real_allocation.active_owner(root)
     verify_attempt_binding(root, config_path, ticker, connector, owner, attempt)
@@ -956,7 +1197,7 @@ def verify_rebalance_admission(root, config_path, ticker, connector, state, wall
                                *, allow_cycle_token=None, expected_client_order_id=None):
     """Return a narrow practical-admission proof for the confirmed manual owner only."""
     if ticker != MANUAL_TICKER:
-        raise ManualMarketError("Manual rebalance admission is BTWUSDT only")
+        raise ManualMarketError("Manual rebalance admission is TRUSTUSDT only")
     if not isinstance(state, dict) or not isinstance(wallet, dict):
         raise ManualMarketError("Manual rebalance state/wallet missing")
     inflight = state.get("rebalance_inflight")
@@ -1076,7 +1317,7 @@ def reverify_manual_increase_admission(admission, connector, ticker, *, action=N
 async def manual_execution_terms(connector, symbol, min_notional):
     """Fetch fresh symbol rules and actual taker rate for a strict manual order."""
     if symbol != MANUAL_TICKER:
-        raise ManualMarketError("Manual MARKET is BTWUSDT only")
+        raise ManualMarketError("Manual MARKET is TRUSTUSDT only")
     minimum = _dec(min_notional, "manual min_notional")
     if minimum < 0:
         raise ManualMarketError("Manual MARKET min_notional invalid")
@@ -1097,7 +1338,7 @@ async def precheck_manual_increase(connector, *, symbol, leg, side, requested_qt
                                    min_notional, leverage, budget):
     """Pre-submit practical MARKET check for a standard manual REAL increase."""
     if symbol != MANUAL_TICKER:
-        raise ManualMarketError("Manual increase is BTWUSDT only")
+        raise ManualMarketError("Manual increase is TRUSTUSDT only")
     expected_side = "BUY" if leg == "LONG" else "SELL" if leg == "SHORT" else None
     if expected_side is None or side != expected_side:
         raise ManualMarketError("Manual increase leg/side mismatch")
@@ -1290,7 +1531,7 @@ async def _notify(config, message, notifier=None):
                 await sender("MANUAL MARKET RECONCILIATION REQUIRED", message)
         elif isinstance(config, dict) and config.get("telegram_enabled") is True:
             from core.notifier import TelegramNotifier
-            sender = TelegramNotifier()
+            sender = TelegramNotifier(queue_only=True)
             try:
                 await sender.send_alert("MANUAL MARKET RECONCILIATION REQUIRED", message)
             finally:
@@ -1420,7 +1661,7 @@ async def _require_no_orders(connector):
 
 
 async def open_pair(connector, root, config_path, ticker, config, notifier=None,
-                    register_owner=None):
+                    register_owner=None, approval=None, observe_paper=None):
     root, config_path = Path(root), Path(config_path)
     params = validate_manual_config(ticker, config)
     lock_path = root / "core" / "manual_market_launch.lock"
@@ -1445,6 +1686,9 @@ async def open_pair(connector, root, config_path, ticker, config, notifier=None,
             account_key = real_allocation.account_key(connector)
         except Exception as error:
             raise ManualMarketError(f"Manual market account identity unavailable: {error}") from error
+        if not callable(observe_paper):
+            raise ManualMarketError("Exact PAPER binding observation required")
+        _approval_check(approval, root, config_path, ticker, await observe_paper(), account_key)
         verify = getattr(connector, "verify_connection", None)
         if not callable(verify):
             raise ManualMarketError("Exchange connector verification unavailable; zero orders")
@@ -1489,11 +1733,16 @@ async def open_pair(connector, root, config_path, ticker, config, notifier=None,
         for name in ("set_margin_type", "set_leverage"):
             if not callable(getattr(connector, name, None)):
                 raise ManualMarketError(f"Exchange {name} unavailable; zero orders")
+        _approval_check(approval, root, config_path, ticker, await observe_paper(), account_key)
+        approval_sha = _durable_claim(root, approval)
         try:
+            _approval_check(_verify_claim(root, approval_sha), root, config_path, ticker, await observe_paper(), account_key)
             await connector.set_margin_type(ticker, "CROSSED")
+            _approval_check(_verify_claim(root, approval_sha), root, config_path, ticker, await observe_paper(), account_key)
             await connector.set_leverage(ticker, int(params["leverage"]))
         except Exception as error:
             raise ManualMarketError(f"CROSS/leverage setup failed; zero orders: {error}") from error
+        _approval_check(_verify_claim(root, approval_sha), root, config_path, ticker, await observe_paper(), account_key)
         state, wallet = await real_allocation.prepare(connector, root, ticker, config)
         owner = real_allocation.active_owner(root)
         if (not isinstance(owner, dict) or owner.get("ticker") != ticker
@@ -1520,15 +1769,16 @@ async def open_pair(connector, root, config_path, ticker, config, notifier=None,
                         "Config parameters changed during owner registration; reconciliation required")
                 if latest_config.get("live_swarm") != [ticker]:
                     raise ManualMarketError(
-                        "Manual registration live_swarm is not exactly sole BTW ticker")
+                        "Manual registration live_swarm is not exactly sole TRUST ticker")
                 if latest_binding["protected_sha256"] != expected_registration_protected:
                     raise ManualMarketError(
                         "Protected config changed during owner registration outside expected "
-                        "sole-BTW live_swarm/PAPER tickers binding")
+                        "sole-TRUST live_swarm/PAPER tickers binding")
             except Exception as error:
                 reason = str(error)
                 blocked_attempt = {
                     "attempt_id": uuid4().hex, "ticker": ticker, "version": VERSION,
+                    "approval_sha256": approval_sha,
                     "config_sha256": config_binding["raw_sha256"],
                     "protected_config_sha256": config_binding["protected_sha256"],
                     "config_tickers_sha256": config_binding["config_tickers_sha256"],
@@ -1560,6 +1810,7 @@ async def open_pair(connector, root, config_path, ticker, config, notifier=None,
             "attempt_id": attempt_id,
             "ticker": ticker,
             "version": VERSION,
+            "approval_sha256": approval_sha,
             "config_sha256": config_sha,
             "protected_config_sha256": protected_sha,
             "config_tickers_sha256": tickers_sha,
@@ -1587,6 +1838,7 @@ async def open_pair(connector, root, config_path, ticker, config, notifier=None,
         state["status"] = "reconciliation_required"
         state["manual_market"] = {
             "attempt_id": attempt_id, "version": VERSION, "status": "authorized",
+            "approval_sha256": approval_sha,
             "ticker": ticker, "owner_id": owner["id"],
             "config_sha256": config_sha, "protected_config_sha256": protected_sha,
             "config_tickers_sha256": tickers_sha, "account_key": account_key,
@@ -1618,7 +1870,14 @@ async def open_pair(connector, root, config_path, ticker, config, notifier=None,
         attempt["first_submitted_at"] = time.time()
         _save_pair(root, config_path, ticker, state, wallet)
         _save_attempt(root, attempt)
-        verify_attempt_binding(root, config_path, ticker, connector, owner, read_attempt(root, ticker))
+        try:
+            verify_attempt_binding(root, config_path, ticker, connector, owner, read_attempt(root, ticker))
+            _approval_check(_verify_claim(root, approval_sha), root, config_path, ticker, await observe_paper(), account_key, registered=True)
+        except Exception as error:
+            state, attempt = await _block(root, config_path, config, ticker, owner, attempt, state, wallet,
+                "blocked_binding", f"Manual approval/binding changed before first order: {error}",
+                notifier=notifier, raw_cash=str(compute_raw_cash(state, wallet, params, ticker)[1]))
+            raise ManualMarketBlocked(attempt["block_reason"]) from error
         executor = PortfolioExecutor(connector, base_ticker=ticker)
         first_plan = plan["legs"][first_leg]
         first_order = attempt["orders"][first_leg]
@@ -1726,6 +1985,7 @@ async def open_pair(connector, root, config_path, ticker, config, notifier=None,
         _save_attempt(root, attempt)
         try:
             verify_attempt_binding(root, config_path, ticker, connector, owner, read_attempt(root, ticker))
+            _approval_check(_verify_claim(root, approval_sha), root, config_path, ticker, await observe_paper(), account_key, registered=True)
         except Exception as error:
             snapshot = await _safe_positions(connector)
             state, attempt = await _block(

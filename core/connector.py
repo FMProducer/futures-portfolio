@@ -8,6 +8,7 @@ from binance.client import Client
 from binance.exceptions import BinanceAPIException
 import requests.exceptions
 from core.direct_network import configure_session
+from core.bank_pilot_roles import SDKCapability, require_scope, AuthorityError
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,12 @@ def retry_on_network_error(retries: int = 3, delay: float = 2.0):
     return decorator
 
 class BinanceConnector:
-    def __init__(self, api_key: str, secret_key: str, testnet: bool = True, base_ticker: str = "BTCUSDT"):
+    def __init__(self, api_key: str = None, secret_key: str = None, testnet: bool = True, base_ticker: str = "BTCUSDT", *, purpose="READ_ONLY"):
+        if purpose not in {"READ_ONLY", "REAL", "PAPER_PUBLIC"}: raise ValueError("invalid connector purpose")
+        if purpose=="PAPER_PUBLIC" and (api_key is not None or secret_key is not None):
+            raise AuthorityError("PAPER public connector refuses supplied credentials")
+        if purpose=="REAL": require_scope()
+        self.purpose=purpose
         self.testnet = testnet
         self.base_ticker = base_ticker
         self.api_key = api_key
@@ -79,6 +85,8 @@ class BinanceConnector:
     async def verify_connection(self):
         """Явная проверка связи перед началом работы бота."""
         if self.client is None:
+            if self.purpose=="PAPER_PUBLIC" and (self.api_key is not None or self.secret_key is not None):
+                raise AuthorityError("PAPER public connector refuses supplied credentials")
             def _init_client():
                 # Настройка сессии: отключаем доверие к системному окружению (прокси)
                 requests_params = {
@@ -105,7 +113,12 @@ class BinanceConnector:
                 return client
 
             # Делегируем блокирующий вызов в отдельный поток (ping=False — без spot timeout)
-            self.client = await asyncio.to_thread(_init_client)
+            # SDK is only exposed through explicit read/effect allowlist.
+            if self.purpose=="REAL": require_scope()
+            import hashlib
+            key=hashlib.sha256((str(bool(self.testnet))+":"+self.api_key).encode()).hexdigest() if self.api_key and self.api_key!="YOUR_API_KEY" else None
+            self.client = SDKCapability(await asyncio.to_thread(_init_client), key if self.purpose=="REAL" else None,
+                                        public_only=self.purpose=="PAPER_PUBLIC")
             self.futures_client = self.client
 
         # Проверка через futures endpoint (не spot!)
@@ -270,6 +283,8 @@ class BinanceConnector:
 
     @retry_on_network_error(retries=3, delay=2.0)
     async def get_free_balance(self) -> float:
+        if self.purpose=="PAPER_PUBLIC":
+            raise AuthorityError("PAPER public connector denies account balance")
         if not self.api_key or self.api_key == "YOUR_API_KEY":
             return 10000.0
         balances = await asyncio.to_thread(self.futures_client.futures_account_balance)
@@ -279,13 +294,14 @@ class BinanceConnector:
     @retry_on_network_error(retries=3, delay=2.0)
     async def get_bnb_balance(self) -> float:
         """Получение баланса BNB на фьючерсном аккаунте."""
+        if self.purpose=="PAPER_PUBLIC":
+            raise AuthorityError("PAPER public connector denies account balance")
         if not self.api_key or self.api_key == "YOUR_API_KEY":
             return 0.0
         balances = await asyncio.to_thread(self.futures_client.futures_account_balance)
         bnb_balance = next((b["balance"] for b in balances if b["asset"] == "BNB"), 0.0)
         return float(bnb_balance)
 
-    @retry_on_network_error(retries=3, delay=2.0)
     async def set_leverage(self, symbol: str, leverage: int):
         """Установка плеча для символа."""
         return await asyncio.to_thread(
@@ -294,7 +310,6 @@ class BinanceConnector:
             leverage=leverage
         )
 
-    @retry_on_network_error(retries=3, delay=2.0)
     async def set_margin_type(self, symbol: str, margin_type: str):
         """Установка типа маржи (ISOLATED или CROSS)."""
         try:
@@ -329,7 +344,6 @@ class BinanceConnector:
             symbol=symbol
         )
 
-    @retry_on_network_error(retries=3, delay=2.0)
     async def place_limit_order(self, symbol: str, side: str, qty: float, price: float,
                                 position_side: str = "BOTH", reduce_only: bool = False,
                                 time_in_force: str = "GTC") -> Dict:
@@ -372,7 +386,6 @@ class BinanceConnector:
             orderId=order_id
         )
 
-    @retry_on_network_error(retries=3, delay=2.0)
     async def cancel_order(self, symbol: str, order_id: int) -> Dict:
         """Отмена ордера."""
         return await asyncio.to_thread(
@@ -387,7 +400,6 @@ class BinanceConnector:
             self.futures_client.futures_get_order,
             symbol=symbol, origClientOrderId=client_order_id)
 
-    @retry_on_network_error(retries=3, delay=2.0)
     async def place_limit_maker_order(self, symbol: str, side: str, qty: float, price: float,
                                        position_side: str = "BOTH", reduce_only: bool = False) -> Dict:
         """

@@ -11,7 +11,7 @@
     48,
     36
   ],
-  "scanner_min_volume_usdt": 20000000,
+  "scanner_min_volume_usdt": 10000000,
   "tickerspool": true,
   "real_use_cumulative_paper_cycles": true,
   "min_cycles_for_rotation": 2,
@@ -96,11 +96,11 @@
   "toxic_blacklist_paper": {},
   "toxic_blacklist_real": {},
   "tickers": [
-    "BANKUSDT",
     "FRAXUSDT",
     "HUSDT",
-    "ICNTUSDT",
+    "HYPERUSDT",
     "PIPPINUSDT",
+    "PLAYUSDT",
     "THEUSDT",
     "TRUSTUSDT",
     "VTHOUSDT"
@@ -111,5 +111,9 @@
   "paper_backtest_gate": true,
   "siphoning_credits": {},
   "funding_reserve_receipts": {},
-  "paper_safe_credits": {}
+  "paper_safe_credits": {
+    "paper:ICNTUSDT:1798492721.875508:2": "0.87233490844",
+    "paper:BANKUSDT:1798492716.4849653:3": "1.1665786328240002",
+    "paper:BANANAUSDT:1798522475.0184693:4": "0.8601666362200037"
+  }
 }

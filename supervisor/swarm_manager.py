@@ -12,11 +12,28 @@ import copy
 import hashlib
 from typing import Dict, List, Set, Any
 from decimal import Decimal, InvalidOperation
-from dotenv import load_dotenv
 from pathlib import Path
 
+# The supervisor service executes this file directly. Its operator imports
+# must resolve to this same manager, including all module-global guards.
+if __name__ == "__main__":
+    project_root = str(Path(__file__).resolve().parent.parent)
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+    import supervisor
+    canonical_name = "supervisor.swarm_manager"
+    current_module = sys.modules[__name__]
+    if sys.modules.get(canonical_name, current_module) is not current_module:
+        raise RuntimeError("Duplicate supervisor manager module")
+    sys.modules[canonical_name] = current_module
+    supervisor.swarm_manager = current_module
+    __package__ = "supervisor"
+
+
 # Загрузка окружения
-load_dotenv()
+from core.bank_pilot_roles import paper_child_environment, require_clean_startup_environment
+if __name__ == "__main__":
+    require_clean_startup_environment()
 
 from scanner.rank_tickers import main as run_scanner
 from core.storage import safe_load_json, safe_save_json, safe_load_json_sync, safe_save_json_sync, update_json
@@ -166,8 +183,255 @@ async def confirm_real_owner(ticker, owner=None, config=None):
             "started_at": started_at, "heartbeat_age_sec": round(heartbeat_age, 3)}
 
 
+# PM2 command completion only means a launch may have escaped the caller.
+# ACK is a bounded, independently observed receipt and live lineage, not a restart permission.
+MANUAL_ACK_TIMEOUT_SEC = 20.0
+MANUAL_ACK_POLL_SEC = 0.10
+MANUAL_ACK_CLOCK_TOLERANCE_MS = 1000
+
+def _ack_digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+def _ack_path(ticker, status):
+    if ticker != "TRUSTUSDT" or status not in ("confirmed", "unknown"):
+        raise ValueError("Invalid manual worker ACK scope")
+    return CORE_PATH / f"manual_market_worker_ack_{status}_{ticker}.json"
+
+def _ack_files(ticker, owner, attempt):
+    from core import manual_market, real_allocation
+    if real_allocation.active_owner(BASE_PATH) != owner:
+        raise ValueError("ACK owner changed")
+    current = manual_market.read_attempt(BASE_PATH, ticker)
+    if (not isinstance(current,dict) or current.get("status") != "complete"
+            or any(current.get(k) != attempt.get(k) for k in ("owner_id","attempt_id","approval_sha256","account_key","ticker"))):
+        raise ValueError("ACK attempt changed/unconfirmed")
+    start_raw = manual_market.worker_start_path(BASE_PATH).read_bytes()
+    consume_raw = manual_market.worker_consume_path(BASE_PATH).read_bytes()
+    ready_raw = manual_market.worker_ready_path(BASE_PATH).read_bytes()
+    claim_raw = manual_market.approval_claim_path(BASE_PATH).read_bytes()
+    start, consume, ready = map(json.loads,(start_raw,consume_raw,ready_raw))
+    checked = manual_market.verify_manual_worker_ready(BASE_PATH, owner)
+    if checked != ready:
+        raise ValueError("ACK READY changed during read")
+    if (start.get("root") != str(BASE_PATH.resolve()) or start.get("ticker") != ticker
+            or start.get("owner_id") != owner.get("id") or start.get("account_key") != owner.get("account_key")
+            or start.get("attempt_id") != attempt.get("attempt_id")
+            or start.get("approval_sha256") != attempt.get("approval_sha256")
+            or start.get("approval_sha256") != _ack_digest(claim_raw)
+            or start.get("source_sha256") != manual_market.approval_source_pins()
+            or start.get("config_sha256") != manual_market.config_digest(CONFIG_PATH)
+            or not isinstance(start.get("token_sha256"), str)
+            or re.fullmatch(r"[a-f0-9]{64}", start["token_sha256"]) is None
+            or consume.get("start_sha256") != _ack_digest(start_raw)
+            or ready.get("consume_sha256") != _ack_digest(consume_raw)
+            or any(consume.get(k) != v for k,v in start.items())
+            or ready.get("pid") != consume.get("pid")
+            or ready.get("owner_id") != owner.get("id")
+            or ready.get("account_key") != owner.get("account_key")):
+        raise ValueError("ACK receipt chain/binding mismatch")
+    values=(start.get("started_ms"),consume.get("consumed_ms"),ready.get("ready_ms"),start.get("expires_ms"))
+    if (any(type(x) is not int or x <= 0 for x in values)
+            or not values[0] <= values[1] < values[3]
+            or not values[1] <= values[2] <= time.time_ns()//1_000_000):
+        raise ValueError("ACK receipt timestamps invalid")
+    return {"start":start,"consume":consume,"ready":ready,"hashes":{
+        "approval_sha256":_ack_digest(claim_raw),"start_sha256":_ack_digest(start_raw),
+        "consume_sha256":_ack_digest(consume_raw),"ready_sha256":_ack_digest(ready_raw)}}
+
+def _normalized_path(value, base=None):
+    if not isinstance(value,str) or not value:
+        raise ValueError("ACK process path missing")
+    p=Path(value)
+    if base is not None and not p.is_absolute():p=Path(base)/p
+    return os.path.normcase(str(p.resolve()))
+
+def _ack_args(args, ticker, token_sha):
+    # The literal operator-issued script arguments; no implicit REAL or extra modes.
+    if (not isinstance(args,list) or len(args)!=7
+            or args[:6] != ["--config","config.json","--ticker",ticker,"--real","--manual-worker-token"]
+            or not isinstance(args[6],str)
+            or _ack_digest(args[6].encode("ascii")) != token_sha):
+        raise ValueError("ACK worker argv/nonce mismatch")
+    return _ack_digest(json.dumps(args,separators=(",",":"),ensure_ascii=False).encode("utf-8"))
+
+def _ack_row(rows, ticker, token_sha):
+    if not isinstance(rows,list):
+        raise ValueError("ACK PM2 roster unknown")
+    real_rows=[]
+    for row in rows:
+        if not isinstance(row,dict) or not isinstance(row.get("name"),str):
+            raise ValueError("ACK PM2 roster invalid")
+        env=row.get("pm2_env")
+        args=(env or {}).get("args",[]) if isinstance(env,dict) else []
+        if row["name"].startswith("real-") or "--real" in args:
+            real_rows.append(row)
+    if len(real_rows)!=1 or real_rows[0]["name"]!="real-"+ticker[:-4].lower():
+        raise ValueError("ACK PM2 foreign/multiple/absent REAL row")
+    row=real_rows[0]; env=row.get("pm2_env")
+    if (not isinstance(env,dict) or env.get("status")!="online"
+            or type(row.get("pid")) is not int or row["pid"]<=0
+            or type(row.get("pm_id")) is not int
+            or type(env.get("pm_uptime")) is not int or env["pm_uptime"]<=0):
+        raise ValueError("ACK PM2 identity/status unknown")
+    script=_normalized_path(env.get("pm_exec_path"), BASE_PATH)
+    interpreter=_normalized_path(env.get("exec_interpreter"), BASE_PATH)
+    if (script!=_normalized_path(str(BASE_PATH/"core/main.py"))
+            or interpreter!=_normalized_path(sys.executable)):
+        raise ValueError("ACK PM2 script/interpreter mismatch")
+    return {"pid":row["pid"],"pm_id":row["pm_id"],"pm_uptime":env["pm_uptime"],
+            "name":row["name"],"script":script,"interpreter":interpreter,
+            "argv_sha256":_ack_args(env.get("args"),ticker,token_sha)}
+
+def observe_manual_worker_lineage(wrapper_pid, child_pid):
+    """Narrow read-only OS observation of the exact claimed wrapper and worker.
+    If psutil/permissions/identity are unavailable, ACK is unknown, never guessed.
+    """
+    import psutil
+    def snapshot(pid):
+        p=psutil.Process(pid)
+        if not p.is_running() or p.status() in (psutil.STATUS_ZOMBIE,psutil.STATUS_DEAD):
+            raise ValueError("ACK OS process not alive")
+        return {"pid":p.pid,"parent_pid":p.ppid(),"created_ms":round(p.create_time()*1000),
+                "exe":p.exe(),"cwd":p.cwd(),"argv":p.cmdline()}
+    wrapper=snapshot(wrapper_pid)
+    worker=snapshot(child_pid)
+    # Exact direct descendant (or direct interpreter, no wrapper indirection).
+    children=psutil.Process(wrapper_pid).children(recursive=False)
+    # Windows venv launcher may own the OS Console Host as well as Python.
+    # Treat only the exact System32 console host as auxiliary, never a second worker.
+    relevant=[]; consoles=[]
+    expected_console=_normalized_path(str(Path(os.environ.get("SystemRoot",r"C:\\Windows"))/"System32/conhost.exe"))
+    for proc in children:
+        if os.name=="nt" and proc.name().lower()=="conhost.exe" and _normalized_path(proc.exe())==expected_console:
+            consoles.append({"pid":proc.pid,"parent_pid":proc.ppid(),
+                             "created_ms":round(proc.create_time()*1000),"exe":expected_console})
+        else:relevant.append(proc.pid)
+    if wrapper_pid!=child_pid:
+        if worker["parent_pid"]!=wrapper_pid or relevant != [child_pid]:
+            raise ValueError("ACK wrapper-child lineage mismatch")
+    elif relevant:
+        raise ValueError("ACK direct interpreter has ambiguous child lineage")
+    if (len(consoles)>1 or any(x["parent_pid"]!=wrapper_pid for x in consoles)
+            or snapshot(wrapper_pid)!=wrapper or snapshot(child_pid)!=worker):
+        raise ValueError("ACK process identity changed during observation")
+    return {"wrapper":wrapper,"worker":worker,"aux_console":consoles}
+
+def _ack_lineage(observation,row,receipts,ticker):
+    if not isinstance(observation,dict) or set(observation)!={"wrapper","worker","aux_console"}:
+        raise ValueError("ACK OS lineage absent")
+    wrapper,child=observation["wrapper"],observation["worker"]
+    if (wrapper.get("pid")!=row["pid"] or child.get("pid")!=receipts["ready"]["pid"]
+            or (wrapper["pid"]!=child["pid"] and child.get("parent_pid")!=wrapper["pid"])):
+        raise ValueError("ACK wrong wrapper/worker PID lineage")
+    born,worker_born=wrapper.get("created_ms"),child.get("created_ms")
+    start=receipts["start"]["started_ms"]; consumed=receipts["consume"]["consumed_ms"]
+    tol=MANUAL_ACK_CLOCK_TOLERANCE_MS
+    if (type(born) is not int or type(worker_born) is not int
+            or abs(born-row["pm_uptime"])>tol
+            or born+tol<start or worker_born+tol<born
+            or worker_born>consumed+tol or born>consumed+tol):
+        raise ValueError("ACK stale/recycled creation time")
+    root=_normalized_path(str(BASE_PATH)); script=_normalized_path(str(BASE_PATH/"core/main.py"))
+    expected_interpreter=_normalized_path(sys.executable)
+    base_interpreter=_normalized_path(getattr(sys,"_base_executable",sys.executable))
+    sanitized={}
+    for role,info,exes in (("wrapper",wrapper,{expected_interpreter}),
+                            ("worker",child,{expected_interpreter,base_interpreter})):
+        cwd=_normalized_path(info.get("cwd"))
+        argv=info.get("argv")
+        if (cwd!=root or _normalized_path(info.get("exe")) not in exes
+                or not isinstance(argv,list) or len(argv)<3
+                or _normalized_path(argv[1],cwd)!=script):
+            raise ValueError("ACK OS cwd/script/executable mismatch")
+        # argv[0] may be the venv redirector or base interpreter on Windows.
+        if _normalized_path(argv[0],cwd) not in {expected_interpreter,base_interpreter}:
+            raise ValueError("ACK OS interpreter argv mismatch")
+        args_digest=_ack_args(argv[2:],ticker,receipts["start"]["token_sha256"])
+        if args_digest!=row["argv_sha256"]:
+            raise ValueError("ACK OS/PM2 argv mismatch")
+        sanitized[role]={"pid":info["pid"],"parent_pid":info["parent_pid"],
+            "created_ms":info["created_ms"],"exe":_normalized_path(info["exe"]),
+            "cwd":cwd,"script":script,"argv_sha256":args_digest}
+    sanitized["aux_console"]=observation["aux_console"]
+    return sanitized
+
+async def _observe_manual_worker_ack(ticker,owner,attempt,config):
+    proof=_ack_files(ticker,owner,attempt)
+    confirmed=await confirm_real_owner(ticker,owner,config=config)
+    row=_ack_row(await get_pm2_processes(),ticker,proof["start"]["token_sha256"])
+    if confirmed["pid"]!=row["pid"] or confirmed["pm_uptime"]!=row["pm_uptime"]:
+        raise ValueError("ACK PM2 row changed")
+    lineage=_ack_lineage(await asyncio.to_thread(observe_manual_worker_lineage,row["pid"],proof["ready"]["pid"]),row,proof,ticker)
+    proof2=_ack_files(ticker,owner,attempt)
+    row2=_ack_row(await get_pm2_processes(),ticker,proof["start"]["token_sha256"])
+    lineage2=_ack_lineage(await asyncio.to_thread(observe_manual_worker_lineage,row["pid"],proof["ready"]["pid"]),row2,proof2,ticker)
+    if proof2!=proof or row2!=row or lineage2!=lineage:
+        raise ValueError("ACK lineage/receipt changed during observation")
+    age=real_heartbeat_age(CORE_PATH,ticker)
+    if (age is None or age<0 or age>=REAL_HEARTBEAT_MAX_AGE_SEC
+            or time.time_ns()//1_000_000-age*1000+MANUAL_ACK_CLOCK_TOLERANCE_MS<proof["ready"]["ready_ms"]):
+        raise ValueError("ACK heartbeat precedes READY or is stale")
+    return {"owner_id":owner["id"],"account_key":owner["account_key"],"ticker":ticker,
+        "attempt_id":attempt["attempt_id"],"receipt_hashes":proof["hashes"],"token_sha256":proof["start"]["token_sha256"],
+        "issued_ms":proof["start"]["started_ms"],"consumed_ms":proof["consume"]["consumed_ms"],
+        "ready_ms":proof["ready"]["ready_ms"],"pm2":row,"lineage":lineage,"confirmation":confirmed,
+        "worker_ready":proof["ready"],"observed_ms":time.time_ns()//1_000_000}
+
+async def wait_manual_worker_ack(ticker,owner,attempt,config):
+    deadline=time.monotonic()+MANUAL_ACK_TIMEOUT_SEC
+    last="ACK absent"
+    while time.monotonic()<deadline:
+        remaining=deadline-time.monotonic()
+        try:
+            proof=await asyncio.wait_for(_observe_manual_worker_ack(ticker,owner,attempt,config),timeout=remaining)
+            if time.monotonic()>=deadline:
+                raise TimeoutError("ACK arrived after deadline")
+            return proof,deadline
+        except TimeoutError:
+            if last=="ACK absent":last="ACK observation timed out"
+            break
+        except (OSError,ValueError,TypeError,KeyError,RuntimeError) as error:
+            # No external exception text with a raw command/nonce is persisted.
+            message=str(error)
+            last=message if message.startswith("ACK ") else type(error).__name__
+        await asyncio.sleep(min(MANUAL_ACK_POLL_SEC,max(0,deadline-time.monotonic())))
+    raise ValueError("ACK deadline expired; "+last)
+
+def persist_manual_worker_ack(ticker,proof,deadline):
+    from core import manual_market
+    if time.monotonic()>=deadline or _ack_path(ticker,"unknown").exists():
+        raise ValueError("ACK deadline expired or already unknown")
+    manual_market._exclusive_json(_ack_path(ticker,"confirmed"),{**proof,"status":"confirmed"},
+                                  "ACK already recorded; no automatic retry")
+
+def persist_manual_worker_unknown(ticker,owner,attempt,error):
+    """Do not write state, wallet or allocation using pre-launch snapshots.
+    The existing active owner/one-shot claim remains the reconciliation barrier.
+    """
+    from core import manual_market
+    message=str(error)
+    reason=message if message.startswith("ACK ") else type(error).__name__
+    refs={}
+    for name,p in (("approval",manual_market.approval_claim_path(BASE_PATH)),
+                   ("start",manual_market.worker_start_path(BASE_PATH)),
+                   ("consume",manual_market.worker_consume_path(BASE_PATH)),
+                   ("ready",manual_market.worker_ready_path(BASE_PATH)),
+                   ("state",CORE_PATH/f"real_state_{ticker}.json"),
+                   ("wallet",CORE_PATH/f"shadow_state_{ticker}.json")):
+        try:refs[name]=_ack_digest(p.read_bytes())
+        except OSError:refs[name]=None
+    manual_market._exclusive_json(_ack_path(ticker,"unknown"),
+        {"status":"unknown","reason":reason,"owner_id":owner["id"],"account_key":owner["account_key"],
+         "ticker":ticker,"attempt_id":attempt["attempt_id"],"approval_sha256":attempt["approval_sha256"],
+         "observed_hashes":refs,"recorded_ms":time.time_ns()//1_000_000,
+         "no_retry":True,"requires_manual_reconciliation":True},
+        "ACK unknown already recorded; no retry")
+
+
 def _merge_three_way(old, mine, latest, field="config"):
     if mine is not _UNSET and latest is not _UNSET and mine == latest:
+        return copy.deepcopy(mine)
+    if old is _UNSET and latest is _UNSET and field in ("paper_stop_blacklist","real_stop_blacklist"):
         return copy.deepcopy(mine)
     if mine is _UNSET:
         return _UNSET if latest == old else copy.deepcopy(latest)
@@ -262,7 +526,136 @@ async def get_pm2_processes() -> List[Dict[str, Any]]:
     return await asyncio.to_thread(read_pm2_status)
 
 
+
+def _manual_pilot_status():
+    """Temporary comparison protection derived only from durable TRUST claim/owner."""
+    from contextlib import closing
+    import sqlite3
+    from core import manual_market, real_allocation
+    ticker=manual_market.MANUAL_TICKER
+    try:
+        ledger=CORE_PATH/"real_budget.sqlite"
+        owners=[]
+        if ledger.is_file():
+            with closing(sqlite3.connect(ledger.resolve().as_uri()+"?mode=ro",uri=True)) as db:
+                owners=db.execute("SELECT id,proof FROM allocations WHERE active=1").fetchall()
+        claim=manual_market.approval_claim_path(BASE_PATH)
+        attempt=manual_market.read_attempt(BASE_PATH,ticker)
+        if len(owners)>1:
+            return True,None,"multiple active REAL owners"
+        if owners:
+            ident,raw=owners[0];owner=json.loads(raw)
+            if (not isinstance(owner,dict) or owner.get("ticker")!=ticker or owner.get("id")!=ident
+                    or not isinstance(attempt,dict) or attempt.get("owner_id")!=ident
+                    or attempt.get("ticker")!=ticker or not claim.is_file()):
+                return True,None,"active REAL owner/attempt unresolved"
+            manual_market._verify_claim(BASE_PATH,attempt.get("approval_sha256"))
+            config=json.loads(Path(CONFIG_PATH).read_bytes())
+            if config.get("live_swarm")!=[ticker]:
+                return True,None,"active REAL registration unresolved"
+            return True,owner,"manual owner active; discretionary rotation held"
+        if not claim.exists() and attempt is None:
+            return False,None,"no manual pilot"
+        marker=read_real_stop_marker(CORE_PATH,ticker)
+        if isinstance(attempt,dict) and isinstance(marker,dict) and marker.get("status")=="closed" and marker.get("owner_id")==attempt.get("owner_id"):
+            from . import operator_real
+            operator_real._closed_receipt_check(ticker,marker["owner_id"])
+            config=json.loads(Path(CONFIG_PATH).read_bytes())
+            if ticker not in (config.get("live_swarm") or []):
+                return False,None,"verified retirement"
+        return True,None,"consumed/unresolved manual approval or owner; no replay"
+    except Exception as error:
+        return True,None,"manual pilot evidence unknown: "+type(error).__name__
+
+
+async def _pilot_paper_safety_accounting():
+    """Keep actual terminal accounting independent of discretionary rotation."""
+    from core.paper_budget import reconcile_terminal_allocations
+    returned,blocked=reconcile_terminal_allocations(BASE_PATH)
+    for ticker in returned:
+        logger.info("PAPER terminal capital returned during manual pilot: %s",ticker)
+    for ticker,reason in blocked.items():
+        logger.error("PAPER terminal allocation retained: %s %s",ticker,reason)
+    signals=BASE_PATH/"signals"
+    # SAFE credit is idempotent and only from a proved terminal PAPER archive.
+    # This legitimate config mutation can make existing REAL rebalance admission HOLD;
+    # do not weaken that protection merely to continue the test.
+    for flag in signals.glob("siphon_paper_*.flag"):
+        ticker=flag.stem.removeprefix("siphon_paper_")
+        if not re.fullmatch(r"[A-Z0-9]+USDT",ticker):continue
+        try:
+            sp=CORE_PATH/f"paper_state_{ticker}.json";wp=CORE_PATH/f"paper_shadow_{ticker}.json"
+            sr,wr=sp.read_bytes(),wp.read_bytes();state,wallet=json.loads(sr),json.loads(wr)
+            archive=BASE_PATH/"history"/f"paper_close_{ticker}_{state['started_at']}.json"
+            a=json.loads(archive.read_bytes());event=a.get("close_event")
+            suffix=f"{state['started_at']}:{state.get('rebalance_cycles',0)}"
+            receipts=[(k,v) for k,v in wallet.get("share_fill_receipts",{}).items() if v.get("event_id")==event]
+            if (state.get("base_ticker")!=ticker or wallet.get("base_ticker")!=ticker
+                    or state.get("stop_reason")!="siphon" or not state.get("paper_close_complete")
+                    or not state.get("trailing_stop_triggered")
+                    or any(state.get(k) for k in ("rebalance_inflight","initial_build_pending","startup_blocked","cash_invariant_violation"))
+                    or (state.get("funding_halt") or {}).get("active")
+                    or a.get("state")!=state or a.get("paper_state")!=wallet
+                    or event not in (f"stop:{suffix}",f"trailing:{suffix}")
+                    or set(wallet.get("positions",{}))!={ticker+"_LONG",ticker+"_SHORT"}
+                    or any(Decimal(str(q))!=0 for q in wallet["positions"].values())
+                    or not receipts or any(v.get("type") not in ("LONG","SHORT")
+                         or k!=f"paper-close:{event}:{v['type']}"
+                         or v.get("symbol")!=ticker+"_"+v["type"]
+                         or str(v.get("reduce_only")).lower()!="true" for k,v in receipts)):
+                raise ValueError("PAPER terminal SAFE evidence incomplete")
+            def credit(latest):
+                if sp.read_bytes()!=sr or wp.read_bytes()!=wr:
+                    raise ValueError("PAPER terminal SAFE evidence changed")
+                return siphoning.credit_reserve(latest,"paper",ticker,state)
+            if await update_json(CONFIG_PATH,credit):
+                logger.warning("PAPER SAFE credit preserved during manual pilot; REAL config admission may HOLD: %s",ticker)
+            reconcile_terminal_allocations(BASE_PATH)
+            # Keep genuine terminal signal for ordinary post-pilot cooldown bookkeeping.
+        except Exception as error:
+            logger.warning("PAPER SAFE signal retained for reconciliation: %s %s",ticker,type(error).__name__)
+
+
+async def _manual_pilot_cycle(owner,reason):
+    """No discretionary PAPER process effect or automatic REAL during the bounded manual test."""
+    logger.warning("MANUAL PILOT HOLD: %s; existing PAPER workers continue, no forced restart",reason)
+    await _pilot_paper_safety_accounting()
+    if owner is None:
+        logger.warning("REAL owner unknown; no automatic recovery. Exact manual STOP remains separate.")
+        return
+    ticker=owner["ticker"]
+    from . import operator_real
+    try:
+        binding=await operator_real.manual_paper_binding(ticker)
+        envelope=json.loads((CORE_PATH/"manual_market_approval_TRUSTUSDT.json").read_bytes())
+        log_label="same admitted PAPER identity" if envelope["document"]["paper_binding"]==binding else "identity changed: GAP/HOLD"
+        logger.info("MANUAL comparison %s: %s",ticker,log_label)
+    except Exception:
+        logger.warning("MANUAL comparison %s: PAPER presence GAP/HOLD; no forced reopen",ticker)
+    # Reality of a closed PAPER leg is not a prerequisite for protective REAL stop.
+    flag=BASE_PATH/"signals"/f"stop_real_{ticker}.flag"
+    state=await safe_load_json(str(CORE_PATH/f"real_state_{ticker}.json"),{})
+    if flag.exists() or state.get("trailing_stop_triggered") is True:
+        if await _attempt_existing_real_owner_stop(owner,"manual pilot protective STOP",{}):
+            flag.unlink(missing_ok=True)
+
+
 async def reconcile_swarm_state(target_tickers: List[str], mode: str) -> None:
+    from filelock import FileLock, Timeout
+    if mode != "paper":
+        logger.warning("Automatic REAL reaper refused during manual-only candidate")
+        return
+    try:
+        with FileLock(str(CORE_PATH/"manual_market_operator.lock"),timeout=0), FileLock(str(CORE_PATH/"manual_market_launch.lock"),timeout=0):
+            if _manual_pilot_status()[0]:
+                logger.warning("MANUAL PILOT HOLD: discretionary PAPER reaper refused")
+                return
+            await _reconcile_swarm_state_unlocked(target_tickers,mode)
+    except Timeout:
+        logger.warning("Manual operator busy; PAPER reaper deferred")
+
+
+async def _reconcile_swarm_state_unlocked(target_tickers: List[str], mode: str) -> None:
     """
     Reaper Guard: Математическая сверка декларативного стейта (config)
     и фактического стейта (PM2) с изоляцией Paper/Real сред.
@@ -297,7 +690,7 @@ async def reconcile_swarm_state(target_tickers: List[str], mode: str) -> None:
                 proc = await asyncio.create_subprocess_shell(
                     f"pm2 delete {orphan_name}",
                     stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL
+                    stderr=asyncio.subprocess.DEVNULL, env=paper_child_environment()
                 )
                 await proc.wait()
                 logger.info(f"💀 [HEAL] Процесс {orphan_name} успешно уничтожен.")
@@ -311,7 +704,7 @@ async def reconcile_swarm_state(target_tickers: List[str], mode: str) -> None:
             proc = await asyncio.create_subprocess_shell(
                 "pm2 save",
                 stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL
+                stderr=asyncio.subprocess.DEVNULL, env=paper_child_environment()
             )
             await proc.wait()
         except Exception:
@@ -339,10 +732,8 @@ async def bind_real_stop_target(ticker, *, expected_owner_id=None, connector=Non
     except OSError as error:
         raise ValueError(f"REAL stop binding refused: config file unavailable: {error}") from error
     if connector is None:
-        connector = BinanceConnector(
-            api_key=os.environ.get("BINANCE_API_KEY", config.get("api_key", "")),
-            secret_key=os.environ.get("BINANCE_SECRET_KEY", config.get("secret_key", "")),
-            testnet=config.get("testnet", True))
+        from core import manual_market
+        connector = manual_market.dedicated_real_connector(config, "STOP", owner["account_key"])
     verify = getattr(connector, "verify_connection", None)
     if not callable(verify):
         raise ValueError("REAL stop binding refused: connector verification unavailable")
@@ -379,7 +770,7 @@ async def stop_bot(ticker: str, is_paper: bool = False, *,
     try:
         code = await (await asyncio.create_subprocess_shell(
             f"pm2 delete {proc_name}",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=paper_child_environment()
         )).wait()
         if not is_paper:
             if code != 0:
@@ -396,7 +787,7 @@ async def stop_bot(ticker: str, is_paper: bool = False, *,
             from core.real_allocation import active_owner
             if active_owner(BASE_PATH) is None or active_owner(BASE_PATH).get("id") != expected_owner_id:
                 raise RuntimeError(f'REAL process stop owner changed; close not started: {ticker}')
-            env = os.environ.copy()
+            env = paper_child_environment()
             env['PYTHONPATH'] = str(BASE_PATH)
             digest = binding.get("config_sha256") if isinstance(binding, dict) else None
             if not digest:
@@ -420,7 +811,7 @@ async def stop_bot(ticker: str, is_paper: bool = False, *,
         if is_paper and (CORE_PATH / "paper_budget.sqlite").exists():
             if code != 0:
                 raise RuntimeError(f"PAPER process stop failed: {ticker}")
-            env = os.environ.copy()
+            env = paper_child_environment()
             env["PYTHONPATH"] = str(BASE_PATH)
             close = await asyncio.create_subprocess_exec(
                 sys.executable, str(CORE_PATH / "main.py"), "--config", str(CONFIG_PATH),
@@ -781,17 +1172,17 @@ def worker_source_args(is_paper, config, runtime_root, ticker):
 async def start_bot(ticker: str, is_paper: bool = True, config: dict = None,
                     manual_admission: dict = None):
     if not is_paper:
-        guard_config = config or {}
-        guard_connector = BinanceConnector(
-            api_key=os.environ.get("BINANCE_API_KEY", guard_config.get("api_key", "")),
-            secret_key=os.environ.get("BINANCE_SECRET_KEY", guard_config.get("secret_key", "")),
-            testnet=guard_config.get("testnet", True))
-        if manual_admission is not None:
-            from core import manual_market
-            manual_market.verify_worker_admission(
-                BASE_PATH, CONFIG_PATH, ticker, guard_connector, manual_admission)
-        else:
-            require_bounded_real_execution(guard_connector, ticker, guard_config)
+        from core import manual_market
+        from . import operator_real
+        guard_config=config or {}
+        if ticker!=manual_market.MANUAL_TICKER or manual_admission is None or ticker in guard_config.get("real_stop_blacklist",[]):
+            raise ValueError("Automatic/foreign REAL or mode-specific STOP launch refused")
+        from core.real_allocation import active_owner
+        active = active_owner(BASE_PATH)
+        if not active or not active.get("account_key"):
+            raise ValueError("Manual worker requires active owner/account")
+        guard_connector=manual_market.dedicated_real_connector(guard_config, "MANAGER", active["account_key"])
+        manual_market.verify_worker_admission(BASE_PATH,CONFIG_PATH,ticker,guard_connector,manual_admission)
     entrypoint, runtime_arg = worker_source_args(is_paper, config, BASE_PATH, ticker)
     if runtime_arg and f"p_{ticker}" in await get_running_bots_info():
         return
@@ -854,18 +1245,6 @@ async def start_bot(ticker: str, is_paper: bool = True, config: dict = None,
         from core.funding import live_snapshot_pair_error
         error = live_snapshot_pair_error(str(CORE_PATH / f'real_state_{ticker}.json'),
                                          str(CORE_PATH / f'shadow_state_{ticker}.json'), ticker)
-        if (error and config and not (CORE_PATH/f'real_state_{ticker}.json').exists()
-                and not (CORE_PATH/f'shadow_state_{ticker}.json').exists()):
-            if any(name.startswith('r_') for name in await get_running_bots_info()):
-                raise ValueError('Existing REAL worker requires snapshot reconciliation before allocation')
-            from core.real_allocation import prepare
-            connector = BinanceConnector(api_key=os.environ.get('BINANCE_API_KEY', config.get('api_key', '')),
-                secret_key=os.environ.get('BINANCE_SECRET_KEY', config.get('secret_key', '')),
-                testnet=config.get('testnet', True))
-            await connector.verify_connection()
-            existing, _ = await prepare(connector, BASE_PATH, ticker, config)
-            error = live_snapshot_pair_error(str(CORE_PATH/f'real_state_{ticker}.json'),
-                                             str(CORE_PATH/f'shadow_state_{ticker}.json'), ticker)
         if error:
             raise ValueError(f'REAL launch requires a reconciled snapshot: {error}')
     if existing.get("startup_blocked") or existing.get("status") in ("portfolio_default", "modeled_liquidation", "reconciliation_required"):
@@ -906,15 +1285,7 @@ async def start_bot(ticker: str, is_paper: bool = True, config: dict = None,
                 release(BASE_PATH, ticker, existing, wallet)
             restart_capital = float(wallet["balance"])
         else:
-            connector = BinanceConnector(
-                api_key=os.environ.get("BINANCE_API_KEY", config.get("api_key", "")),
-                secret_key=os.environ.get("BINANCE_SECRET_KEY", config.get("secret_key", "")),
-                testnet=config.get("testnet", True))
-            await connector.verify_connection()
-            positions = await connector.get_positions()
-            if any(float(p["qty"]) != 0 for key, p in positions.items() if key.split("_")[0] == ticker):
-                raise ValueError(f"REAL terminal close is unverified: {ticker}")
-            await reset_bot_state_files(ticker, False, config, capital_override=float(wallet["balance"]))
+            raise ValueError("Manual-only REAL terminal restart refused; reconcile separately")
     if not runtime_arg and is_paper and config and (CORE_PATH / "paper_budget.sqlite").exists():
         from core.paper_budget import reserve, bind
         portfolio = config.get("portfolios", [{}])[0]
@@ -981,13 +1352,19 @@ async def start_bot(ticker: str, is_paper: bool = True, config: dict = None,
 
     # Add PM2 restart limits to prevent infinite restart loops
     # max_restarts=10, min_uptime=60s (60000ms)
-    cmd = f'pm2 start {entrypoint} --name "{proc_name}" --cwd "{BASE_PATH}" --update-env --interpreter "{sys.executable}" --instances 1 --max-restarts 10 --restart-delay 5000 -- --config config.json --ticker {ticker} {mode_flag}{runtime_arg}'
+    restart_policy="--max-restarts 10 --restart-delay 5000" if is_paper else "--no-autorestart"
+    if not is_paper:
+        token = manual_market.claim_manual_worker_start(BASE_PATH,CONFIG_PATH,ticker,guard_connector,manual_admission,
+                                                await operator_real.manual_paper_binding(ticker))
+        runtime_arg += f" --manual-worker-token {token}"
+    cmd = f'pm2 start {entrypoint} --name "{proc_name}" --cwd "{BASE_PATH}" --update-env --interpreter "{sys.executable}" --instances 1 {restart_policy} -- --config config.json --ticker {ticker} {mode_flag}{runtime_arg}' 
     process = await asyncio.create_subprocess_shell(
-        cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+        cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env={**paper_child_environment(), "PYTHONPATH": str(BASE_PATH)}
     )
     _, error = await process.communicate()
     if process.returncode:
-        raise RuntimeError(f"PM2 start failed for {proc_name} (exit {process.returncode}): {error.decode(errors='replace')[-2000:]}")
+        detail = error.decode(errors="replace")[-2000:] if is_paper else "manual worker effect unknown; no retry"
+        raise RuntimeError(f"PM2 start failed for {proc_name} (exit {process.returncode}): {detail}")
 
 def calculate_bot_score(ticker: str, p: dict, is_running_real: bool, is_in_drawdown: bool, min_cycles_required: int) -> float:
     """
@@ -1373,6 +1750,19 @@ async def _reconcile_existing_real_owner(connector, owner):
 
 
 async def manage_swarm():
+    from filelock import FileLock, Timeout
+    # Same locks as operator and manual_pair; no new parallel admission/reaper race.
+    try:
+        with FileLock(str(CORE_PATH/"manual_market_operator.lock"),timeout=0), FileLock(str(CORE_PATH/"manual_market_launch.lock"),timeout=0):
+            hold,owner,reason=_manual_pilot_status()
+            if hold:
+                return await _manual_pilot_cycle(owner,reason)
+            return await _manage_swarm_normal()
+    except Timeout:
+        logger.warning("Manual operator busy; discretionary PAPER cycle deferred")
+
+
+async def _manage_swarm_normal():
     logger.info("--- Starting Pure Live Supervisor (Strict Scanner Sync) ---")
     config = await safe_load_json(CONFIG_PATH, {})
     if not config: return
@@ -1406,32 +1796,10 @@ async def manage_swarm():
         config["live_swarm"] = set(config["live_swarm"])
 
     # Инициализация коннектора для операций на бирже
-    api_key = os.environ.get("BINANCE_API_KEY", config.get("api_key", ""))
-    secret_key = os.environ.get("BINANCE_SECRET_KEY", config.get("secret_key", ""))
     connector = None
-    real_capability_refused = None
-    if not paper_only:
-        connector = BinanceConnector(api_key=api_key, secret_key=secret_key, testnet=config.get("testnet", True))
-        guard_ticker = (config.get("real_whitelist") or config.get("tickers") or [""])[0]
-        try:
-            require_bounded_real_execution(connector, guard_ticker, config)
-        except ValueError as error:
-            real_capability_refused = error
-            logger.warning("REAL management disabled by capability preflight: %s", error)
-        else:
-            await connector.verify_connection()
-    manage_real = not paper_only and real_capability_refused is None
+    real_capability_refused = None if paper_only else ValueError("Manual-only candidate: automatic REAL disabled")
+    manage_real = False
     real_owner = None
-    if real_capability_refused is not None and not paper_only:
-        real_owner = await _confirmed_existing_real_owner(connector, config)
-        if real_owner is not None:
-            logger.warning(
-                "REAL new start disabled by capability; exact-owner accompaniment enabled: %s",
-                real_owner["ticker"])
-        else:
-            logger.warning(
-                "REAL new start disabled by capability; no confirmed existing owner; "
-                "REAL management skipped and PAPER preserved")
 
     # !!! [SAFETY GATE] !!!
     # 0. Принудительная проверка согласованности роя с биржевыми позициями
@@ -1478,7 +1846,7 @@ async def manage_swarm():
 
             # 1. Удаляем из live_swarm в любом случае
             live_swarm = config.get("live_swarm", [])
-            if ticker in live_swarm:
+            if mode_tag == "real" and ticker in live_swarm:
                 live_swarm.remove(ticker)
                 config["live_swarm"] = live_swarm
                 logger.info(f"🗑️ {ticker} removed from live_swarm (signal: {signal_type})")
@@ -1491,12 +1859,11 @@ async def manage_swarm():
                     config[bl_key] = {}
                 config[bl_key][ticker] = now_ts + toxic_cooldown_sec
 
-                if "black_list" not in config:
-                    config["black_list"] = set()
-                config["black_list"].add(ticker)
+                stop_key = "paper_stop_blacklist" if mode_tag == "paper" else "real_stop_blacklist"
+                config[stop_key] = sorted(set(config.get(stop_key,[])) | {ticker})
 
                 logger.critical(
-                    f"🚫 STOP signal: {ticker} ({mode_tag}) → {bl_key} + black_list "
+                    f"🚫 STOP signal: {ticker} ({mode_tag}) → {bl_key} + mode-specific STOP list "
                     f"(expires {time.ctime(now_ts + toxic_cooldown_sec)})"
                 )
 
@@ -1694,7 +2061,7 @@ async def manage_swarm():
         symbol = r['symbol']
         if config.get("probation_paper", {}).get(symbol, 0) > time.time():
             continue
-        if symbol in bl_paper:
+        if symbol in bl_paper or symbol in config.get("paper_stop_blacklist",[]):
             logger.info(f"⏳ {symbol} is in Toxic Quarantine. Skipping.")
             continue
         clean_scanner.append(r)
@@ -1716,6 +2083,7 @@ async def manage_swarm():
 
     # Фильтруем тикеры в toxic_blacklist_paper — они не должны попадать в инкубатор
     old_incubator = [t for t in old_incubator if t not in bl_paper
+                     and t not in config.get("paper_stop_blacklist",[])
                      and config.get("probation_paper", {}).get(t, 0) <= time.time()]
 
     old_perf_tasks = [get_bot_efficiency(t, config) for t in old_incubator]
@@ -1963,7 +2331,7 @@ async def manage_swarm():
     if not selection_ready(BASE_PATH, config):
         logger.info('PAPER execution deferred: close occurred during selection')
         return
-    await reconcile_swarm_state(final_incubator, "paper")
+    await _reconcile_swarm_state_unlocked(final_incubator, "paper")
     real_cleanup_pool = list(set(target_real_bots).union(set(config.get("real_whitelist", []))))
     if manage_real:
         await reconcile_swarm_state(real_cleanup_pool, "real")
@@ -2061,7 +2429,7 @@ async def manage_swarm():
 
     config = await _save_swarm_config(CONFIG_PATH, initial_config, config)
     await (await asyncio.create_subprocess_shell(
-        "pm2 save", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+        "pm2 save", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=paper_child_environment()
     )).wait()
     logger.info(f"Cycle Complete. REAL Swarm: {config['live_swarm']}")
 
@@ -2075,29 +2443,8 @@ async def manage_swarm():
 
 
 async def _ensure_real_bots_alive(config: dict):
-    """
-    Verifies that all tickers in live_swarm have running PM2 processes.
-    If a real bot is missing from PM2, relaunches it.
-    This handles the case where supervisor restart kills all PM2 processes
-    but live_swarm config still lists them.
-    """
-    live_swarm = config.get("live_swarm", [])
-    if not live_swarm:
-        return
-
-    running_bots = await get_running_bots_info()
-    running_real = {k.replace("r_", "") for k in running_bots if k.startswith("r_")}
-
-    for ticker in live_swarm:
-        if ticker not in running_real:
-            logger.warning(
-                f"🔄 Real bot {ticker} is in live_swarm but not running in PM2. Restarting..."
-            )
-            try:
-                await start_bot(ticker, is_paper=False, config=config)
-                logger.info(f"✅ Restarted real bot {ticker}")
-            except Exception as e:
-                logger.error(f"❌ Failed to restart real bot {ticker}: {e}")
+    if config.get("live_swarm"):
+        logger.warning("Manual-only REAL: no automatic process restart; reconcile explicitly")
 
 if __name__ == "__main__":
     asyncio.run(manage_swarm())

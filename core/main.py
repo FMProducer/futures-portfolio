@@ -11,17 +11,16 @@ from typing import Dict, List, Any
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
-from dotenv import load_dotenv
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 # Pin package imports to the selected source checkout before loading runtime settings.
 _PAPER_RUNTIME_ROOT = None
 if __name__ == "__main__" and any(arg.split("=", 1)[0] == "--paper-runtime-root" for arg in sys.argv[1:]):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    load_dotenv(dotenv_path=Path.cwd() / ".env")
-else:
-    load_dotenv()
 
+from core.bank_pilot_roles import paper_child_environment, require_clean_startup_environment
+if __name__ == "__main__":
+    require_clean_startup_environment()
 from core.connector import BinanceConnector
 from core.calculator import PortfolioCalculator, select_tick_actions
 from core import backtest_rules
@@ -68,7 +67,7 @@ async def self_kill_pm2(ticker: str, is_paper: bool) -> None:
             proc = await asyncio.create_subprocess_shell(
                 cmd,
                 stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL, env=paper_child_environment(),
             )
             await asyncio.wait_for(proc.communicate(), timeout=5)
             logging.info(f"PM2 self-kill: stopped {proc_name}")
@@ -1109,7 +1108,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
                 await asyncio.sleep(86400)
 
     if raw_virtual < 0:
-        record_bucket_normalization(state, "VIRTUAL", raw_virtual, base_ticker, paper_mode, logger, TelegramNotifier())
+        record_bucket_normalization(state, "VIRTUAL", raw_virtual, base_ticker, paper_mode, logger, TelegramNotifier(queue_only=True))
         state["virt_debt"] = 0
         if legacy_virtual_block:
             state.pop("startup_blocked", None)
@@ -1287,7 +1286,7 @@ async def rebalance_loop(connector: BinanceConnector, config_path: str, state_fi
     margin_critical = portfolio_cfg.get("margin_ratio_critical", 2.0)
 
     # Инициализация уведомлений
-    notifier = TelegramNotifier()
+    notifier = TelegramNotifier(queue_only=True)
     config_base = os.path.splitext(os.path.basename(config_path))[0]
     
     # Инициализация экзекутора
@@ -3271,6 +3270,7 @@ if __name__ == "__main__":
     parser.add_argument("--expect-live-snapshot", action="store_true",
                         help="Require a usable live snapshot pair; block startup when it is lost, corrupt or mismatched")
     parser.add_argument("--paper-runtime-root", help="Existing PAPER runtime directory for isolated source")
+    parser.add_argument("--manual-worker-token", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--expected-owner-id", default=None,
                         help="Expected active REAL owner id for a bound --stop --real")
     parser.add_argument("--expected-account-key", default=None,
@@ -3323,6 +3323,11 @@ if __name__ == "__main__":
     else:
         is_paper_instance = cfg.get("paper_mode", False)
 
+    if args.manual_worker_token is not None and (is_paper_instance or args.stop or args.wipe or not args.real):
+        parser.error("Manual worker launch token allowed only for explicit REAL worker")
+    if not is_paper_instance and not args.stop and (not args.real or not args.manual_worker_token or args.wipe):
+        parser.error("Explicit one-use manual REAL worker start required")
+
     # Configure individual logger
     log_dir = (_PAPER_RUNTIME_ROOT / "core" if _PAPER_RUNTIME_ROOT else Path(__file__).resolve().parent) / "logs"
     os.makedirs(log_dir, exist_ok=True)
@@ -3369,8 +3374,8 @@ if __name__ == "__main__":
         instance_state_file = os.path.abspath(os.path.join(os.path.dirname(__file__), f"real_state_{base_ticker}.json"))
         instance_paper_state_file = os.path.abspath(os.path.join(os.path.dirname(__file__), f"shadow_state_{base_ticker}.json"))
     
-    api_key = os.environ.get("BINANCE_API_KEY", cfg.get("api_key", ""))
-    secret_key = os.environ.get("BINANCE_SECRET_KEY", cfg.get("secret_key", ""))
+    # PAPER uses public data only; the REAL provider is separate and independently enrolled.
+    api_key = secret_key = None
 
     # [Hardware Block] Zombie Mode to prevent PM2 autorestart loop and API spam
     pre_state = safe_load_json_sync(instance_state_file, {})
@@ -3382,22 +3387,38 @@ if __name__ == "__main__":
             time.sleep(86400)
 
     pre_wallet = safe_load_json_sync(instance_paper_state_file, {})
-    if not args.stop and not is_paper_instance and not _real_has_open_positions(pre_wallet):
-        try:
-            guard_connector = BinanceConnector(api_key=api_key, secret_key=secret_key, testnet=cfg.get("testnet", True))
-            require_bounded_real_execution(guard_connector, base_ticker, cfg)
-        except ValueError as error:
-            logger.critical(str(error))
-            sys.exit(1)
-
-    if os.environ.get("MOCK_MODE") == "1":
-        from connector import BinanceConnectorMock
-        connector = BinanceConnectorMock()
+    consume_sha = None
+    if not is_paper_instance:
+        from core.real_allocation import active_owner
+        root = Path(instance_state_file).resolve().parent.parent
+        owner = active_owner(root)
+        if not owner or owner.get("ticker") != base_ticker:
+            parser.error("Manual REAL requires exact active owner")
+        if args.stop:
+            # Separate protective STOP: bound to current owner/marker/config, not OPEN expiry/PAPER.
+            from core.live_close import verify_real_close_binding
+            marker = safe_load_json_sync(str(root / "core" / f"operator_stop_{base_ticker}.json"), {})
+            if (not args.expected_owner_id or not args.expected_account_key or not args.expected_config_sha256
+                    or owner["id"] != args.expected_owner_id or owner["account_key"] != args.expected_account_key
+                    or marker.get("owner_id") != owner["id"] or marker.get("status") != "pending"):
+                parser.error("Manual REAL close requires pending exact-owner STOP marker")
+            connector = manual_market.dedicated_real_connector(cfg, "STOP_CHILD", owner["account_key"])
+            verify_real_close_binding(root, base_ticker, pre_state, pre_wallet, connector,
+                expected_owner_id=args.expected_owner_id, expected_account_key=args.expected_account_key)
+        else:
+            from supervisor import operator_real
+            connector = manual_market.dedicated_real_connector(cfg, "WORKER", owner["account_key"])
+            consume_sha = asyncio.run(manual_market.consume_manual_worker_start(
+                root, args.config, base_ticker, connector, args.manual_worker_token,
+                lambda: operator_real.manual_paper_binding(base_ticker)))
+        # A crash/unknown after the durable consume is never automatically retried.
+        asyncio.run(connector.verify_connection())
+        logger.info("Dedicated REAL connector verified")
     else:
         @retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=1, min=2, max=10),
                before_sleep=lambda retry_state: logger.warning(f"Connection failed, retrying... (attempt {retry_state.attempt_number})"))
         async def init_connector():
-            conn = BinanceConnector(api_key=api_key, secret_key=secret_key, testnet=cfg.get("testnet", True))
+            conn = BinanceConnector(api_key=api_key, secret_key=secret_key, testnet=cfg.get("testnet", True), purpose="PAPER_PUBLIC")
             await conn.verify_connection()
             return conn
 
@@ -3434,5 +3455,7 @@ if __name__ == "__main__":
                                        expected_account_key=args.expected_account_key,
                                        expected_config_sha256=args.expected_config_sha256))
         else:
+            if not is_paper_instance:
+                manual_market.acknowledge_manual_worker(root, consume_sha)
             logger.info(f"State files: {instance_state_file}, {instance_paper_state_file}; mode={'PAPER' if is_paper_instance else 'REAL'}")
             asyncio.run(rebalance_loop(connector, args.config, instance_state_file, instance_paper_state_file, logger, ticker_override=base_ticker, paper_mode_override=is_paper_instance, expect_live_snapshot=args.expect_live_snapshot))

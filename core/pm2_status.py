@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from core.bank_pilot_roles import paper_child_environment
 
 
 _NODE_RPC = r"""
@@ -51,6 +52,7 @@ def read_pm2_status():
         [node, '-e', _NODE_RPC, str(root)], capture_output=True,
         encoding='utf-8', timeout=6,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        env=paper_child_environment(),
     )
     if result.returncode:
         raise RuntimeError(f'PM2 status unavailable: {result.stderr.strip()[:200]}')
